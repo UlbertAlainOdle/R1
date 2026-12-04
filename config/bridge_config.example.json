@@ -1,0 +1,13 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 18765,
+  "mode": "auto",
+  "spark_base_url": "https://saya.<your-tailnet>.ts.net",
+  "spark_bridge_prefix": "/api/bridge/illusion",
+  "spark_token_env": "SAYA_GAME_BRIDGE_TOKEN",
+  "spark_token": "",
+  "bypass_system_proxy_for_ts_net": true,
+  "enable_tts_for_main_saya": true,
+  "outbox_sync_interval_seconds": 15,
+  "request_timeout_seconds": 35
+}

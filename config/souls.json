@@ -1,0 +1,15 @@
+{
+  "privacy_for_main_memory": "romantic_summary",
+  "auto_bind_first_island_girl_if_unmatched": true,
+  "auto_register_island_npcs": true,
+  "main_persona_id": "saya",
+  "bindings": [
+    {
+      "persona_id": "saya",
+      "is_main": true,
+      "match_names": ["Saya", "saya", "沙耶", "纱耶"],
+      "match_card_files": [],
+      "notes": "主绑定角色：直连 Spark 27B/35B 主模型 + Qwen3-TTS 克隆声线 + 四端共享记忆"
+    }
+  ]
+}

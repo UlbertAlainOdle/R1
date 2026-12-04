@@ -1,0 +1,16 @@
+# Private local configuration & tokens (never commit!)
+config/bridge_config.json
+*.env
+
+# Runtime episode queues, discovered local card names, and logs
+data/
+
+# Machine-specific game file SHA-256 baseline & config backups
+safety/baseline_manifest.json
+safety/cfg_backups/
+
+# Python / build caches
+__pycache__/
+*.py[cod]
+*.tmp
+*.bak
