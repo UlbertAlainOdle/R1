@@ -61,6 +61,21 @@ namespace DearLink.AI
             }
         }
 
+        internal static bool HandleGuiEvent(Event ev)
+        {
+            if (!IsOpen || ev == null)
+                return false;
+
+            if (ev.type == UnityEngine.EventType.KeyDown && ev.keyCode == KeyCode.Escape)
+            {
+                NativeDialogueUI.MarkEscapeSuppressed();
+                Hide();
+                ev.Use();
+                return true;
+            }
+            return false;
+        }
+
         internal static void Tick()
         {
             if (!IsOpen)
@@ -73,7 +88,10 @@ namespace DearLink.AI
             }
 
             if (UnityEngine.Input.GetKeyDown(KeyCode.Escape))
+            {
+                NativeDialogueUI.MarkEscapeSuppressed();
                 Hide();
+            }
         }
 
         private static void RefreshNow()

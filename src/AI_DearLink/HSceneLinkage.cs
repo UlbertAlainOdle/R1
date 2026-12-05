@@ -29,6 +29,8 @@ namespace DearLink.AI
         {
             get
             {
+                if (DearLinkPlugin.AllowHSceneWhisperEntry == null || !DearLinkPlugin.AllowHSceneWhisperEntry.Value)
+                    return false;
                 if (!PerceptionAndArbiter.IsHSceneActive() || activeScene == null || inPostHEndPhase)
                     return false;
                 try
@@ -73,6 +75,13 @@ namespace DearLink.AI
             orgasmCount = 0;
             poseCount = 1;
             inPostHEndPhase = false;
+
+            if (!CanInteractInHScene)
+                NativeDialogueUI.CloseInputBar();
+
+            ChaControl cha = GetPrimaryFemale();
+            if (cha != null && cha.fileParam != null && !string.IsNullOrEmpty(cha.fileParam.fullname))
+                IslandEventJournal.RecordSharedPlayerEvent(cha.fileParam.fullname, "与玩家进入了亲密独处（H场景）");
         }
 
         internal static void OnPoseChange()
@@ -144,6 +153,10 @@ namespace DearLink.AI
               .Append("\"summary\":\"").Append(BridgeClient.JsonEscape(summary)).Append("\",")
               .Append("\"romantic_summary\":\"").Append(BridgeClient.JsonEscape(romantic)).Append("\"")
               .Append("}");
+
+            IslandEventJournal.RecordSharedPlayerEvent(
+                fullName,
+                string.Format("刚刚在海岛（{0}）与玩家亲密缠绵了约 {1} 分钟（变换 {2} 次姿势，高潮 {3} 次）", env, mins, poseCount, orgasmCount));
 
             BridgeClient.PostEpisodeAsync(epId, sb.ToString());
         }

@@ -38,13 +38,20 @@ saya-legacy-web-review.service (127.0.0.1:8000 -> saya-next/scripts/legacy-web-a
 
 ## 二、一键接入步骤（自带备份与 SHA-256 校验，可随时一键回退）
 
-### Step 1：在 DGX Spark 上拉取本仓库并执行安装工具
+### Step 1：在 DGX Spark 上拉取/更新本仓库并执行安装工具
 
 假设 `Dear` 仓库位于 `~/Dear`（请按 Spark 上的实际路径替换）：
 
 ```bash
+# 首次接入：
 git clone https://github.com/UlbertAlainOdle/R1.git ~/R1
 python3 ~/R1/spark_bundle/spark_patch_tool.py install ~/Dear
+
+# 已接入 v1.0 升级到 v2.0（保留原 Token 与原备份 SHA-256，幂等覆盖更新）：
+git -C ~/R1 pull
+python3 ~/R1/spark_bundle/spark_patch_tool.py install ~/Dear
+systemctl --user stop saya-legacy-web-review.service || true
+bash ~/Dear/saya-next/scripts/legacy-review.sh start
 ```
 
 `spark_patch_tool.py install` 会自动完成以下工作（并在 `~/Dear/.dearlink_spark_backup/manifest.json` 保存原文件备份与原始 SHA-256）：
@@ -130,8 +137,13 @@ bash ~/Dear/saya-next/scripts/spark-npc-submodel.sh status
 - `souls.json`：主角色 Saya 绑定规则（支持用户在游戏内按 `LeftCtrl + K` 在线一键切换绑定角色）与跨端记忆隐私模式（`romantic_summary` | `game_only` | `full`）；
 - `personas/<persona_id>.json`：每位少女独立的性格标签、对玩家的印象、**最多 5 条滚动私人心事队列（`private_thoughts`）**、最近 12 条跨游戏回忆（含 AI-Syoujyo 与 HoneySelect 2）及最近 16 条对话上下文；
 - `episodes_ledger.json`：基于 `episode_id` 的幂等去重账本（防止 Windows 离线信箱重试时重复写入）。
-- **与 Saya 主记忆库（网页 / QQ 互通）的边界**：
-  仅当事件中 `include_saya == true` 且 `privacy_mode != "game_only"` 时，调用 `original.kb_system.add_memory(..., category="episodic", source="game_illusion")` 写入脱敏后的温和浪漫摘要（`romantic_summary`），所有完整细节仅保留在 `games/illusion/personas/saya.json` 供游戏内直白回忆。
+- **与 Saya 主记忆库（`kb_system` / Memory V4 / 网页 / QQ / 情绪系统）的深度互通（v2.0）**：
+  1. **原生记忆读取召回**：每次在岛上与主角色 Saya 交谈时，`DearMemoryAdapter` 会优先调用 `kb_system.build_memory_v4_context_with_audit`（当 `memory_v4_read_enabled` 开启时）并补充 `kb_system.get_relevant_memories`（分层核心记忆 + SQLite FTS5 + 向量嵌入检索），同时注入 `mood_continuity` 的实时跨端情绪状态，使游戏内的 Saya 完整记得网页端/QQ 端聊过的偏好、约定与近况。
+  2. **原生记忆产生与归档**：
+     - 玩家在游戏聊天中说出显式记忆指令（如“记住我喜欢……”）时，直接走 `saya_app.services.chat_memory_writes.capture_before_answer` 原生事务账本（`memory3.sqlite3`）；
+     - 对话中出现值得长期保存的事实/约定时自动提炼写入 `kb_system`，全部游戏对话独立落入 `session_mc_illusion_YYYYMMDD.jsonl`（遵循 `Dear` 游戏会话命名空间，绝不污染 Web 左侧普通聊天列表），并定期/跨日自动汇总归档（`source="session_archive"`）；
+     - 跨游戏事件（AI-Syoujyo H 场景与 HoneySelect 2 外出）在 `include_saya == true` 且 `privacy_mode != "game_only"` 时，通过 `with bind_origin(None): kb.add_memory(..., source="session_archive", category="event")` 安全写入（自动同步 SQLite FTS5、向量库、记忆图谱与 Memory V4）；
+     - 每次对话后通过 `mood_continuity.update_from_motion` 将游戏内情绪回写至 `emotion_engine`。
 
 ### 2. HTTP 路由契约（前缀 `/api/bridge/illusion`，均需 `Authorization: Bearer <TOKEN>`）
 

@@ -40,13 +40,23 @@ LOG_DIR = DATA_DIR / "logs"
 ALLOWED_ACTIONS = {
     "none",
     "follow_player",
+    "date_pair_walk",
+    "stop_follow",
+    "release_to_native",
     "approach_talk",
     "search_eat",
+    "search_drink",
     "search_cook",
     "search_sleep",
     "search_bath",
     "search_break",
-    "release_to_native",
+    "wash_face",
+    "pet_animal",
+    "check_storage",
+    "gather_items",
+    "invite_eat",
+    "invite_break",
+    "invite_sleep",
 }
 
 ALLOWED_EMOTIONS = {
@@ -446,6 +456,10 @@ class BridgeState:
             queued = list(self.pending_commands)
             self.pending_commands.clear()
 
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("autonomous_candidate"), dict):
+            cand = snapshot["autonomous_candidate"]
+            cand["soul"] = self.resolve_soul(cand, allow_auto_register=True)
+
         if self.check_spark_health():
             try:
                 status, _, resp_bytes = self.spark_request("POST", "perception", body=snapshot, timeout=6.0)
@@ -602,20 +616,42 @@ class BridgeState:
 
         weather = str((perception or {}).get("weather_desc") or "海风微拂")
         feeling = str((perception or {}).get("self_feeling") or "状态不错")
+        session_events = (perception or {}).get("session_events") or []
 
-        if any(k in user_text for k in ("跟我走", "跟着我", "一起来", "follow")):
+        if any(k in user_text for k in ("牵手", "约会散步")):
             return {
-                "reply_text": f"嗯！我跟在你身边，外面的天气正好是{weather}呢。（离线回退模式）",
+                "reply_text": f"好呀，那就牵着你的手一起慢慢走吧，现在的海岛是{weather}呢。（离线回退模式）",
+                "emotion": "shy",
+                "blush": 0.35,
+                "action": "date_pair_walk",
+            }
+        if any(k in user_text for k in ("跟我走", "跟我来", "跟着我", "一起来", "一起走", "follow")):
+            return {
+                "reply_text": f"嗯！我跟在你身边一起走，外面的天气正好是{weather}呢。（离线回退模式）",
                 "emotion": "happy",
                 "blush": 0.15,
                 "action": "follow_player",
             }
-        if any(k in user_text for k in ("饿", "吃饭", "做饭", "料理")):
+        if any(k in user_text for k in ("陪我吃", "一起吃")):
             return {
-                "reply_text": "好呀，说到这个我也觉得有点馋了，我去看看厨房那边有什么食材~（离线回退模式）",
+                "reply_text": "好呀，我们一起去餐桌那边吃点东西吧~（离线回退模式）",
+                "emotion": "happy",
+                "blush": 0.15,
+                "action": "invite_eat",
+            }
+        if any(k in user_text for k in ("做饭", "料理", "下厨")):
+            return {
+                "reply_text": "好呀，我去看看料理台那边有什么食材，给你做点好吃的~（离线回退模式）",
                 "emotion": "happy",
                 "blush": 0.1,
                 "action": "search_cook",
+            }
+        if any(k in user_text for k in ("饿", "吃饭", "吃点")):
+            return {
+                "reply_text": "说到这个我也觉得有点馋了，我去找点东西吃~（离线回退模式）",
+                "emotion": "happy",
+                "blush": 0.1,
+                "action": "search_eat",
             }
         if any(k in user_text for k in ("洗澡", "沐浴")):
             return {
@@ -624,23 +660,38 @@ class BridgeState:
                 "blush": 0.25,
                 "action": "search_bath",
             }
-        if any(k in user_text for k in ("休息", "累", "睡觉")):
+        if any(k in user_text for k in ("睡觉", "睡一觉")):
             return {
-                "reply_text": f"我现在{feeling}，那我先去歇一会儿，待会再来找你。（离线回退模式）",
+                "reply_text": f"我现在{feeling}，那我先去床上睡一会儿，晚安呀。（离线回退模式）",
+                "emotion": "tender",
+                "blush": 0.15,
+                "action": "search_sleep",
+            }
+        if any(k in user_text for k in ("休息", "累", "坐会儿")):
+            return {
+                "reply_text": f"我现在{feeling}，那我先找个地方坐下歇一会儿。（离线回退模式）",
                 "emotion": "tender",
                 "blush": 0.1,
                 "action": "search_break",
             }
-        if any(k in user_text for k in ("自由活动", "不用跟", "散步", "去忙吧")):
+        if any(k in user_text for k in ("自由活动", "不用跟", "别跟", "去忙吧")):
             return {
-                "reply_text": "好嘞，那我在附近随便转转，有事随时叫我！",
+                "reply_text": "好嘞，那我在附近自由转转，有事随时叫我！",
                 "emotion": "neutral",
                 "blush": 0.0,
-                "action": "release_to_native",
+                "action": "stop_follow",
+            }
+        if session_events and any(k in user_text for k in ("刚才", "刚刚", "做了什么", "发生了什么", "今天")):
+            recent = "；".join(str(x) for x in session_events[-3:])
+            return {
+                "reply_text": f"我记得呀，刚才在岛上：{recent}。（离线回退模式）",
+                "emotion": "happy",
+                "blush": 0.1,
+                "action": "none",
             }
         if memories and any(k in user_text for k in ("上次", "记得", "温泉", "约会", "之前", "昨天")):
             return {
-                "reply_text": f"当然记得呀……{memories[0]}，现在想起来还是觉得心跳好快。（离线回退模式）",
+                "reply_text": f"当然记得呀……{memories[0]}，现在想起来还是觉得很温暖。（离线回退模式）",
                 "emotion": "shy",
                 "blush": 0.65,
                 "action": "none",

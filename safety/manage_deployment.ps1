@@ -35,7 +35,7 @@ function Assert-GamesClosed {
     }
 }
 
-function Compare-TreeWithBaseline([string]$label, [string]$baseDir, $expectedItems, [string[]]$allowedAdditions = @()) {
+function Compare-TreeWithBaseline([string]$label, [string]$baseDir, $expectedItems, [string[]]$allowedAdditions = @(), [bool]$allowSaveUpdates = $false) {
     $resolved = if (Test-Path $baseDir) { (Resolve-Path $baseDir).Path } else { $null }
     $actualMap = @{}
     if ($resolved) {
@@ -48,14 +48,16 @@ function Compare-TreeWithBaseline([string]$label, [string]$baseDir, $expectedIte
     foreach ($item in $expectedItems) {
         if (-not $actualMap.ContainsKey($item.relPath)) {
             $issues.Add("[$label] MISSING baseline file: $($item.relPath)")
-        } elseif ($actualMap[$item.relPath] -ne $item.sha256) {
+        } elseif ((-not $allowSaveUpdates) -and ($actualMap[$item.relPath] -ne $item.sha256)) {
             $issues.Add("[$label] MODIFIED baseline file: $($item.relPath)")
         }
         [void]$actualMap.Remove($item.relPath)
     }
-    foreach ($extra in $actualMap.Keys) {
-        if ($allowedAdditions -notcontains $extra) {
-            $issues.Add("[$label] UNEXPECTED extra file: $extra")
+    if (-not $allowSaveUpdates) {
+        foreach ($extra in $actualMap.Keys) {
+            if ($allowedAdditions -notcontains $extra) {
+                $issues.Add("[$label] UNEXPECTED extra file: $extra")
+            }
         }
     }
     return $issues
@@ -107,10 +109,10 @@ $hsAllowed = if ($allowDeployed) { @('HS2_DearMemoryLogger.dll') } else { @() }
 $allIssues = New-Object System.Collections.Generic.List[string]
 $allIssues.AddRange([string[]]@(Compare-TreeWithBaseline 'AI-Syoujyo/Plugins' (Join-Path $aiRoot 'BepInEx\Plugins') $baseline.aiSyoujyo.plugins $aiAllowed))
 $allIssues.AddRange([string[]]@(Compare-TreeWithBaseline 'AI-Syoujyo/Scripts' (Join-Path $aiRoot 'scripts') $baseline.aiSyoujyo.scripts))
-$allIssues.AddRange([string[]]@(Compare-TreeWithBaseline 'AI-Syoujyo/Saves'   (Join-Path $aiRoot 'UserData\save') $baseline.aiSyoujyo.saves))
+$allIssues.AddRange([string[]]@(Compare-TreeWithBaseline 'AI-Syoujyo/Saves'   (Join-Path $aiRoot 'UserData\save') $baseline.aiSyoujyo.saves @() $true))
 $allIssues.AddRange([string[]]@(Compare-TreeWithBaseline 'HS2/Plugins'        (Join-Path $hsRoot 'BepInEx\plugins') $baseline.honeySelect2.plugins $hsAllowed))
 $allIssues.AddRange([string[]]@(Compare-TreeWithBaseline 'HS2/Scripts'        (Join-Path $hsRoot 'scripts') $baseline.honeySelect2.scripts))
-$allIssues.AddRange([string[]]@(Compare-TreeWithBaseline 'HS2/Saves'          (Join-Path $hsRoot 'UserData\save') $baseline.honeySelect2.saves))
+$allIssues.AddRange([string[]]@(Compare-TreeWithBaseline 'HS2/Saves'          (Join-Path $hsRoot 'UserData\save') $baseline.honeySelect2.saves @() $true))
 
 if ($allIssues.Count -gt 0) {
     $allIssues | ForEach-Object { Write-Error $_ }

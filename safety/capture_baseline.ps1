@@ -8,14 +8,17 @@ if (Test-Path $manifestPath) {
     exit 0
 }
 
-function Get-TreeSnapshot([string]$baseDir, [string]$filter = '*') {
+function Get-TreeSnapshot([string]$baseDir, [string]$filter = '*', [string[]]$excludeRel = @()) {
     if (-not (Test-Path $baseDir)) { return @() }
     $resolved = (Resolve-Path $baseDir).Path
     Get-ChildItem -Path $resolved -Recurse -File -Filter $filter | Sort-Object FullName | ForEach-Object {
-        [ordered]@{
-            relPath = $_.FullName.Substring($resolved.Length).TrimStart('\', '/')
-            size    = $_.Length
-            sha256  = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash
+        $rel = $_.FullName.Substring($resolved.Length).TrimStart('\', '/')
+        if ($excludeRel -notcontains $rel) {
+            [ordered]@{
+                relPath = $rel
+                size    = $_.Length
+                sha256  = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash
+            }
         }
     }
 }
@@ -27,12 +30,12 @@ $snapshot = [ordered]@{
     createdAtUtc = [DateTime]::UtcNow.ToString('o')
     aiSyoujyo = [ordered]@{
         saves   = @(Get-TreeSnapshot (Join-Path $aiRoot 'UserData\save'))
-        plugins = @(Get-TreeSnapshot (Join-Path $aiRoot 'BepInEx\Plugins'))
+        plugins = @(Get-TreeSnapshot (Join-Path $aiRoot 'BepInEx\Plugins') '*' @('AI1116_DearLink.dll'))
         scripts = @(Get-TreeSnapshot (Join-Path $aiRoot 'scripts'))
     }
     honeySelect2 = [ordered]@{
         saves   = @(Get-TreeSnapshot (Join-Path $hsRoot 'UserData\save'))
-        plugins = @(Get-TreeSnapshot (Join-Path $hsRoot 'BepInEx\plugins'))
+        plugins = @(Get-TreeSnapshot (Join-Path $hsRoot 'BepInEx\plugins') '*' @('HS2_DearMemoryLogger.dll'))
         scripts = @(Get-TreeSnapshot (Join-Path $hsRoot 'scripts'))
     }
 }

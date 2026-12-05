@@ -20,6 +20,8 @@ namespace DearLink.AI
         private static GameObject hSubtitleBanner;
         private static Text hSubtitleText;
         private static InputField inputField;
+        private static Button sendButton;
+        private static Button closeButton;
         private static Text targetLabel;
         private static Text statusHintLabel;
         private static Font uiFont;
@@ -36,6 +38,10 @@ namespace DearLink.AI
         private static bool openedCaptionOutsideComm;
         private static float hideHBannerAtUnscaled;
 
+        private static int openedAtFrame = -100;
+        private static int suppressEscUntilFrame = -100;
+        private static float suppressEscUntilUnscaled = -100f;
+
         internal static bool IsInputFocused
         {
             get { return barPanel != null && barPanel.activeSelf && inputField != null && inputField.isFocused; }
@@ -44,6 +50,25 @@ namespace DearLink.AI
         internal static bool IsBarOpen
         {
             get { return barPanel != null && barPanel.activeSelf; }
+        }
+
+        internal static bool ShouldSuppressEscape
+        {
+            get
+            {
+                if (DearLinkPlugin.EnabledEntry == null || !DearLinkPlugin.EnabledEntry.Value)
+                    return false;
+                return IsBarOpen
+                    || DearLinkPanel.IsOpen
+                    || Time.frameCount <= suppressEscUntilFrame
+                    || Time.unscaledTime <= suppressEscUntilUnscaled;
+            }
+        }
+
+        internal static void MarkEscapeSuppressed()
+        {
+            suppressEscUntilFrame = Time.frameCount + 5;
+            suppressEscUntilUnscaled = Time.unscaledTime + 0.24f;
         }
 
         internal static void Dispose()
@@ -55,7 +80,78 @@ namespace DearLink.AI
                 barPanel = null;
                 hSubtitleBanner = null;
                 inputField = null;
+                sendButton = null;
+                closeButton = null;
             }
+        }
+
+        internal static bool HandleGuiEvent(Event ev)
+        {
+            if (!IsBarOpen || ev == null)
+                return false;
+
+            if (ev.type != UnityEngine.EventType.KeyDown)
+                return false;
+
+            if (ev.keyCode == KeyCode.Escape)
+            {
+                MarkEscapeSuppressed();
+                CloseInputBar();
+                ev.Use();
+                return true;
+            }
+
+            bool isEnter = ev.keyCode == KeyCode.Return
+                || ev.keyCode == KeyCode.KeypadEnter
+                || ev.character == '\n'
+                || ev.character == '\r';
+
+            if (isEnter)
+            {
+                // Ignore the exact frame the bar was opened via Enter so opening never instantly submits.
+                if (Time.frameCount <= openedAtFrame + 1)
+                {
+                    ev.Use();
+                    return true;
+                }
+
+                // Do not prematurely send while Chinese/Japanese IME candidate composition is active.
+                string imeComp = UnityEngine.Input.compositionString;
+                if (!string.IsNullOrEmpty(imeComp))
+                    return false;
+
+                TrySubmitFromCurrentInput();
+                ev.Use();
+                return true;
+            }
+
+            return false;
+        }
+
+        internal static void TrySubmitFromCurrentInput()
+        {
+            if (!IsBarOpen || waitingResponse || inputField == null)
+                return;
+
+            string text = (inputField.text ?? string.Empty).Trim();
+            if (!string.IsNullOrEmpty(text))
+            {
+                SubmitText(text);
+            }
+            else
+            {
+                // Keep focus inside the input box if user pressed Enter on empty text.
+                FocusInputField();
+            }
+        }
+
+        private static void FocusInputField()
+        {
+            if (inputField == null || !IsBarOpen)
+                return;
+            if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject != inputField.gameObject)
+                EventSystem.current.SetSelectedGameObject(inputField.gameObject);
+            inputField.ActivateInputField();
         }
 
         internal static void Tick()
@@ -75,6 +171,12 @@ namespace DearLink.AI
             if (!IsBarOpen)
                 return;
 
+            if (PerceptionAndArbiter.IsHSceneActive() && !HSceneLinkage.CanInteractInHScene)
+            {
+                CloseInputBar();
+                return;
+            }
+
             if (!PerceptionAndArbiter.IsMapReady() && !HSceneLinkage.CanInteractInHScene)
             {
                 CloseInputBar();
@@ -83,22 +185,21 @@ namespace DearLink.AI
 
             if (UnityEngine.Input.GetKeyDown(KeyCode.Escape))
             {
+                MarkEscapeSuppressed();
                 CloseInputBar();
                 return;
             }
 
-            if ((UnityEngine.Input.GetKeyDown(KeyCode.Return) || UnityEngine.Input.GetKeyDown(KeyCode.KeypadEnter))
-                && !waitingResponse)
+            if (Time.frameCount > openedAtFrame + 1
+                && (UnityEngine.Input.GetKeyDown(KeyCode.Return) || UnityEngine.Input.GetKeyDown(KeyCode.KeypadEnter))
+                && string.IsNullOrEmpty(UnityEngine.Input.compositionString))
             {
-                string text = inputField != null ? (inputField.text ?? string.Empty).Trim() : string.Empty;
-                if (!string.IsNullOrEmpty(text))
-                    SubmitText(text);
+                TrySubmitFromCurrentInput();
             }
         }
 
         internal static void OpenForNearestOrCompanion()
         {
-            // Support whisper chat inside active H-scene without touching ADV.TextScenario!
             if (PerceptionAndArbiter.IsHSceneActive())
             {
                 if (!HSceneLinkage.CanInteractInHScene)
@@ -126,6 +227,8 @@ namespace DearLink.AI
         {
             if (girl == null)
                 return;
+            if (PerceptionAndArbiter.IsHSceneActive() && !HSceneLinkage.CanInteractInHScene)
+                return;
             OpenInputBarInternal(girl, girl.ChaControl, girl.CharaName, girlKey, "island");
         }
 
@@ -137,16 +240,14 @@ namespace DearLink.AI
             activeDisplayName = name ?? "她";
             activeGirlKey = girlKey;
             activeSceneMode = sceneMode;
+            openedAtFrame = Time.frameCount;
 
             targetLabel.text = (sceneMode == "hscene" ? "耳畔私语「" : "对「") + activeDisplayName + "」说：";
-            statusHintLabel.text = "Enter 发送 ｜ Esc 关闭 ｜ 按住 V 语音";
+            statusHintLabel.text = "Enter 或点[发送]发出 ｜ Esc 关闭 ｜ 按住 V 语音";
             inputField.text = string.Empty;
             barPanel.SetActive(true);
 
-            if (EventSystem.current != null)
-                EventSystem.current.SetSelectedGameObject(inputField.gameObject);
-            inputField.ActivateInputField();
-            inputField.Select();
+            FocusInputField();
 
             if (girl != null)
                 OrientGirlTowardPlayer(girl);
@@ -162,7 +263,7 @@ namespace DearLink.AI
 
         internal static void BeginPushToTalk()
         {
-            if (pttRecording || waitingResponse || IsInputFocused)
+            if (pttRecording || waitingResponse || IsBarOpen)
                 return;
 
             if (PerceptionAndArbiter.IsHSceneActive())
@@ -245,7 +346,8 @@ namespace DearLink.AI
             string mode = activeSceneMode;
 
             waitingResponse = true;
-            inputField.text = string.Empty;
+            if (inputField != null)
+                inputField.text = string.Empty;
             CloseInputBar();
 
             if (mode != "hscene")
@@ -257,7 +359,7 @@ namespace DearLink.AI
             {
                 waitingResponse = false;
                 AudioClip clip = BridgeClient.ConsumeAttachedClip();
-                HandleReply(girl, cha, dispName, girlKey, mode, null, reply, clip);
+                HandleReply(girl, cha, dispName, girlKey, mode, userText, reply, clip);
             });
         }
 
@@ -267,15 +369,15 @@ namespace DearLink.AI
             string dispName,
             int girlKey,
             string mode,
-            string recognizedUserSpeech,
+            string userUtterance,
             ChatReplyPayload reply,
             AudioClip voiceClip)
         {
             if (reply == null)
                 return;
 
-            if (!string.IsNullOrEmpty(recognizedUserSpeech) && mode != "hscene")
-                MapUIContainer.AddLog("你（语音）", recognizedUserSpeech, null);
+            if (!string.IsNullOrEmpty(reply.RecognizedText) && mode != "hscene")
+                MapUIContainer.AddLog("你（语音）", reply.RecognizedText, null);
 
             if (!reply.Ok || string.IsNullOrEmpty(reply.ReplyText))
             {
@@ -285,6 +387,9 @@ namespace DearLink.AI
             }
 
             string speaker = string.IsNullOrEmpty(reply.SpeakerName) ? dispName : reply.SpeakerName;
+            string effectiveUserText = !string.IsNullOrEmpty(reply.RecognizedText) ? reply.RecognizedText : userUtterance;
+            IslandEventJournal.RecordDialogueExchange(girl, speaker, effectiveUserText, reply.ReplyText, reply.Action);
+
             if (mode == "hscene")
             {
                 ShowHSubtitleBanner(speaker, reply.ReplyText);
@@ -299,7 +404,7 @@ namespace DearLink.AI
 
             PresentReply(girl, speaker, reply.ReplyText, reply.Emotion, reply.Blush, voiceClip, reply.Choices);
             if (!string.IsNullOrEmpty(reply.Action) && reply.Action != "none" && girl != null)
-                PerceptionAndArbiter.TryExecuteIntent(girl, girlKey, reply.Action);
+                PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText);
         }
 
         internal static void PresentReply(
@@ -324,6 +429,11 @@ namespace DearLink.AI
 
             if (choices != null && choices.Count > 0 && PerceptionAndArbiter.IsMapReady())
                 PresentNativeChoices(girl, choices);
+        }
+
+        internal static void ShowAmbientCaptionAfterCommExit(string speakerName, string replyText)
+        {
+            ShowNativeCaption(speakerName, replyText, false);
         }
 
         private static void DisplayAppropriateCaption(string speakerName, string message, bool keepOpenLonger, bool isHScene)
@@ -364,7 +474,7 @@ namespace DearLink.AI
                         if (!inComm)
                         {
                             openedCaptionOutsideComm = true;
-                            float secs = keepOpenLonger ? 25f : Mathf.Clamp(4f + (message != null ? message.Length * 0.14f : 3f), 5f, 16f);
+                            float secs = keepOpenLonger ? 25f : Mathf.Clamp(4.5f + (message != null ? message.Length * 0.14f : 3f), 5.5f, 16f);
                             autoHideCaptionAtUnscaled = Time.unscaledTime + secs;
                         }
                     }
@@ -518,6 +628,38 @@ namespace DearLink.AI
             }
         }
 
+        private static Button CreateBarButton(Transform parent, string objName, string label, Color32 bgColor, Vector2 rightOffset, Vector2 size, UnityEngine.Events.UnityAction onClick)
+        {
+            GameObject btnObj = new GameObject(objName, typeof(RectTransform), typeof(Image), typeof(Button));
+            btnObj.transform.SetParent(parent, false);
+            RectTransform rt = btnObj.GetComponent<RectTransform>();
+            rt.anchorMin = new Vector2(1f, 0f);
+            rt.anchorMax = new Vector2(1f, 0f);
+            rt.pivot = new Vector2(1f, 0f);
+            rt.anchoredPosition = rightOffset;
+            rt.sizeDelta = size;
+            Image img = btnObj.GetComponent<Image>();
+            img.color = bgColor;
+
+            GameObject txtObj = new GameObject("Label", typeof(RectTransform), typeof(Text));
+            txtObj.transform.SetParent(btnObj.transform, false);
+            RectTransform tRt = txtObj.GetComponent<RectTransform>();
+            tRt.anchorMin = Vector2.zero;
+            tRt.anchorMax = Vector2.one;
+            tRt.offsetMin = Vector2.zero;
+            tRt.offsetMax = Vector2.zero;
+            Text t = txtObj.GetComponent<Text>();
+            t.font = uiFont;
+            t.fontSize = 15;
+            t.color = Color.white;
+            t.alignment = TextAnchor.MiddleCenter;
+            t.text = label;
+
+            Button btn = btnObj.GetComponent<Button>();
+            btn.onClick.AddListener(onClick);
+            return btn;
+        }
+
         private static void EnsureCanvas()
         {
             if (canvasObj != null)
@@ -535,7 +677,6 @@ namespace DearLink.AI
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
             scaler.referenceResolution = new Vector2(1920f, 1080f);
 
-            // H-Scene non-blocking whisper subtitle banner (never touches ADV.TextScenario!)
             hSubtitleBanner = new GameObject("HWhisperBanner", typeof(RectTransform), typeof(Image));
             hSubtitleBanner.transform.SetParent(canvasObj.transform, false);
             RectTransform hbRt = hSubtitleBanner.GetComponent<RectTransform>();
@@ -570,15 +711,15 @@ namespace DearLink.AI
             panelRt.anchorMax = new Vector2(0.5f, 0f);
             panelRt.pivot = new Vector2(0.5f, 0f);
             panelRt.anchoredPosition = new Vector2(0f, 235f);
-            panelRt.sizeDelta = new Vector2(820f, 76f);
+            panelRt.sizeDelta = new Vector2(860f, 78f);
             Image bg = barPanel.GetComponent<Image>();
-            bg.color = new Color32(22, 24, 30, 228);
+            bg.color = new Color32(22, 24, 30, 232);
 
             GameObject headerObj = new GameObject("TargetLabel", typeof(RectTransform), typeof(Text));
             headerObj.transform.SetParent(barPanel.transform, false);
             RectTransform hRt = headerObj.GetComponent<RectTransform>();
             hRt.anchorMin = new Vector2(0f, 1f);
-            hRt.anchorMax = new Vector2(0.55f, 1f);
+            hRt.anchorMax = new Vector2(0.50f, 1f);
             hRt.pivot = new Vector2(0f, 1f);
             hRt.anchoredPosition = new Vector2(16f, -6f);
             hRt.sizeDelta = new Vector2(0f, 22f);
@@ -591,7 +732,7 @@ namespace DearLink.AI
             GameObject hintObj = new GameObject("StatusHint", typeof(RectTransform), typeof(Text));
             hintObj.transform.SetParent(barPanel.transform, false);
             RectTransform sRt = hintObj.GetComponent<RectTransform>();
-            sRt.anchorMin = new Vector2(0.55f, 1f);
+            sRt.anchorMin = new Vector2(0.50f, 1f);
             sRt.anchorMax = new Vector2(1f, 1f);
             sRt.pivot = new Vector2(1f, 1f);
             sRt.anchoredPosition = new Vector2(-16f, -6f);
@@ -607,9 +748,9 @@ namespace DearLink.AI
             RectTransform iRt = inputBox.GetComponent<RectTransform>();
             iRt.anchorMin = new Vector2(0f, 0f);
             iRt.anchorMax = new Vector2(1f, 0f);
-            iRt.pivot = new Vector2(0.5f, 0f);
-            iRt.anchoredPosition = new Vector2(0f, 8f);
-            iRt.sizeDelta = new Vector2(-32f, 36f);
+            iRt.pivot = new Vector2(0f, 0f);
+            iRt.anchoredPosition = new Vector2(16f, 8f);
+            iRt.sizeDelta = new Vector2(-156f, 36f);
             Image iBg = inputBox.GetComponent<Image>();
             iBg.color = new Color32(38, 42, 52, 255);
 
@@ -640,12 +781,34 @@ namespace DearLink.AI
             ph.fontStyle = FontStyle.Italic;
             ph.color = new Color32(140, 145, 160, 180);
             ph.alignment = TextAnchor.MiddleLeft;
-            ph.text = "输入想对她说的话，按 Enter 发送…";
+            ph.text = "输入想对她说的话，按 Enter 或点击右侧[发送]…";
 
             inputField = inputBox.GetComponent<InputField>();
             inputField.textComponent = txt;
             inputField.placeholder = ph;
             inputField.lineType = InputField.LineType.SingleLine;
+
+            sendButton = CreateBarButton(
+                barPanel.transform,
+                "SendButton",
+                "发送",
+                new Color32(58, 122, 185, 255),
+                new Vector2(-56f, 8f),
+                new Vector2(76f, 36f),
+                () => TrySubmitFromCurrentInput());
+
+            closeButton = CreateBarButton(
+                barPanel.transform,
+                "CloseButton",
+                "×",
+                new Color32(72, 62, 68, 255),
+                new Vector2(-14f, 8f),
+                new Vector2(36f, 36f),
+                () =>
+                {
+                    MarkEscapeSuppressed();
+                    CloseInputBar();
+                });
 
             barPanel.SetActive(false);
         }
@@ -653,6 +816,8 @@ namespace DearLink.AI
         internal static void InjectCommMenuOption(ref CommCommandList.CommandInfo[] options)
         {
             if (options == null || options.Length == 0 || !PerceptionAndArbiter.IsMapReady())
+                return;
+            if (PerceptionAndArbiter.IsHSceneActive())
                 return;
 
             AgentActor companion = Map.Instance.Player.CommCompanion as AgentActor;
@@ -690,6 +855,61 @@ namespace DearLink.AI
         {
             if (DearLinkPlugin.EnabledEntry != null && DearLinkPlugin.EnabledEntry.Value)
                 NativeDialogueUI.InjectCommMenuOption(ref options);
+        }
+    }
+
+    [HarmonyPatch(typeof(AIProject.GameUtil), "GameEnd", new Type[] { typeof(bool) })]
+    internal static class BlockGameEndOnEscapePatch
+    {
+        private static bool Prefix()
+        {
+            return !NativeDialogueUI.ShouldSuppressEscape;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Scene), "GameEnd", new Type[] { typeof(bool) })]
+    internal static class BlockSceneGameEndOnEscapePatch
+    {
+        private static bool Prefix()
+        {
+            return !NativeDialogueUI.ShouldSuppressEscape;
+        }
+    }
+
+    [HarmonyPatch(typeof(MapUIContainer), "SwitchSystemMenu")]
+    internal static class BlockSwitchSystemMenuOnEscapePatch
+    {
+        private static bool Prefix()
+        {
+            return !NativeDialogueUI.ShouldSuppressEscape;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedCancel")]
+    internal static class BlockInputCancelOnEscapePatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.ShouldSuppressEscape)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedKey", new Type[] { typeof(KeyCode) })]
+    internal static class BlockInputEscapeKeyPatch
+    {
+        private static bool Prefix(KeyCode key, ref bool __result)
+        {
+            if (key == KeyCode.Escape && NativeDialogueUI.ShouldSuppressEscape)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
         }
     }
 }

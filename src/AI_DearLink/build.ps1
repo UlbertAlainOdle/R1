@@ -14,6 +14,7 @@ $references = @(
     (Join-Path $core '0Harmony.dll')
     (Join-Path $managed 'Assembly-CSharp.dll')
     (Join-Path $managed 'Assembly-CSharp-firstpass.dll')
+    (Join-Path $managed 'BehaviorDesigner.Runtime.dll')
     (Join-Path $managed 'IL.dll')
     (Join-Path $managed 'Sirenix.Serialization.dll')
     (Join-Path $managed 'UniRx.dll')
@@ -29,6 +30,7 @@ $references = @(
 
 $sources = @(
     (Join-Path $PSScriptRoot 'BridgeClient.cs')
+    (Join-Path $PSScriptRoot 'IslandEventJournal.cs')
     (Join-Path $PSScriptRoot 'PerceptionAndArbiter.cs')
     (Join-Path $PSScriptRoot 'HSceneLinkage.cs')
     (Join-Path $PSScriptRoot 'DearLinkPanel.cs')

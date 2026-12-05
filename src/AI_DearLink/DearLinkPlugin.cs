@@ -13,11 +13,13 @@ namespace DearLink.AI
     {
         public const string PluginGuid = "local.dear.ailink";
         public const string PluginName = "AI1116 Dear Link";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "2.0.0";
 
         internal static ManualLogSource Log;
         internal static ConfigEntry<bool> EnabledEntry;
         internal static ConfigEntry<bool> AutonomousBehaviorEntry;
+        internal static ConfigEntry<bool> AllowHSceneWhisperEntry;
+        internal static ConfigEntry<int> AutonomousIntervalSecondsEntry;
         internal static ConfigEntry<string> BridgeUrlEntry;
         internal static ConfigEntry<KeyboardShortcut> OpenInputShortcut;
         internal static ConfigEntry<KeyCode> PushToTalkKeyEntry;
@@ -32,12 +34,18 @@ namespace DearLink.AI
             EnabledEntry = Config.Bind("General", "Enabled", true,
                 "启用 DearLink 游戏对话与角色联动总开关。关闭后不拦截任何菜单或行为。");
             AutonomousBehaviorEntry = Config.Bind("General", "AutonomousBehavior", true,
-                "允许 AI 在生理安全与白名单范围内执行柔和的欲望/原生行为切换（如跟随、做饭、休息）。");
+                "允许 AI 角色根据自身状态、环境与想法自主做出合理行动与互动决策（保留原版生存红线）。");
+            AllowHSceneWhisperEntry = Config.Bind("General", "AllowHSceneWhisper", false,
+                "是否允许在 H 场景中开启自由聊天输入条（默认关闭，H 场景仅在结束后静默记录亲密回忆，不打断演出）。");
+            AutonomousIntervalSecondsEntry = Config.Bind("General", "AutonomousDecisionIntervalSeconds", 45,
+                new ConfigDescription(
+                    "海岛自由活动时 AI 角色自主思考下一步行动的最小间隔秒数。",
+                    new AcceptableValueRange<int>(20, 180)));
             BridgeUrlEntry = Config.Bind("General", "BridgeUrl", "http://127.0.0.1:18765",
                 "本机 DearLink Local Bridge 地址（仅限 127.0.0.1 回环）。");
 
             OpenInputShortcut = Config.Bind("Hotkeys", "OpenChatInput", new KeyboardShortcut(KeyCode.Return),
-                "走近少女（或 H 场景内耳语）时呼出自由交谈输入条（默认主键盘 Enter，避开小键盘 KeypadEnter）。");
+                "走近少女时呼出自由交谈输入条（默认主键盘 Enter，避开小键盘 KeypadEnter）。");
             PushToTalkKeyEntry = Config.Bind("Hotkeys", "PushToTalkKey", KeyCode.V,
                 "按住说话热键（默认 V 键，松开自动识别并发送，避开鼠标侧键与所有现有插件）。");
             ControlPanelShortcut = Config.Bind("Hotkeys", "ToggleControlPanel",
@@ -68,6 +76,21 @@ namespace DearLink.AI
             DearLinkPanel.Dispose();
             if (harmony != null)
                 harmony.UnpatchAll(PluginGuid);
+        }
+
+        private void OnGUI()
+        {
+            if (EnabledEntry == null || !EnabledEntry.Value)
+                return;
+
+            Event ev = Event.current;
+            if (ev == null)
+                return;
+
+            if (NativeDialogueUI.HandleGuiEvent(ev))
+                return;
+
+            DearLinkPanel.HandleGuiEvent(ev);
         }
 
         private void Update()

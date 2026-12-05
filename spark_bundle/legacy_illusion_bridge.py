@@ -1,22 +1,26 @@
-"""Spark-native Illusion Game Bridge extension mounted by `saya-next/scripts/legacy-web-app.py`.
+"""Spark-native Illusion Game Bridge v2.0 mounted by `saya-next/scripts/legacy-web-app.py`.
 
 Follows the exact `mount_*` extension architecture of `legacy_voice.py` and `legacy_workspace.py`
 so `$lab/source` (`prepare-lab.sh` / `legacy-review-assets.py` strict source anchors) remains 100% untouched.
 
-Endpoints mounted under `/api/bridge/illusion`:
-  GET  /api/bridge/illusion/health
-  GET  /api/bridge/illusion/souls
-  POST /api/bridge/illusion/souls/bind_main
-  POST /api/bridge/illusion/perception
-  POST /api/bridge/illusion/chat
-  POST /api/bridge/illusion/episodes
-  POST /api/bridge/illusion/asr
-  POST /api/bridge/illusion/tts/stream
+v2.0 Deep Integration Highlights:
+- Native `Dear` (`kb_system`) memory READ: recalls V4 (`build_memory_v4_context_with_audit`) or layered
+  hybrid FTS5 + embedding + core memories (`build_prompt_context_with_audit` / `get_relevant_memories`),
+  `profile.txt` persona, and `mood_continuity` live emotional state for main Saya.
+- Native `Dear` (`kb_system`) memory WRITE: supports explicit in-game memory commands via
+  `chat_memory_writes.capture_before_answer`, autonomous worthy-memory extraction, `session_mc_illusion_*`
+  isolated game-session history, periodic/auto session summary archiving, and `bind_origin(None)` episode
+  persistence (auto-syncing SQLite FTS5 + Embeddings + Graph + Memory V4).
+- Full Autonomous Agency & In-Game Event Awareness: consumes live 20m-witnessed `session_events`,
+  physiological/relationship `self_state`, and `nearby_facilities` (including player Housing furniture)
+  for both interactive chat and free-roam autonomous character decisions.
 """
 
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
+import hashlib
 import hmac
 import json
 import os
@@ -49,15 +53,75 @@ PERSONALITY_LABELS = {
 ALLOWED_ACTIONS = {
     "none",
     "follow_player",
+    "date_pair_walk",
+    "stop_follow",
+    "release_to_native",
     "approach_talk",
     "search_eat",
+    "search_drink",
     "search_cook",
     "search_sleep",
     "search_bath",
     "search_break",
-    "release_to_native",
+    "wash_face",
+    "pet_animal",
+    "check_storage",
+    "gather_items",
+    "invite_eat",
+    "invite_break",
+    "invite_sleep",
 }
+
+ACTION_ALIASES = {
+    "follow": "follow_player",
+    "pair_walk": "follow_player",
+    "walk_together": "follow_player",
+    "date": "date_pair_walk",
+    "hold_hands": "date_pair_walk",
+    "unfollow": "stop_follow",
+    "dismiss": "stop_follow",
+    "free_roam": "release_to_native",
+    "talk": "approach_talk",
+    "approach": "approach_talk",
+    "eat": "search_eat",
+    "drink": "search_drink",
+    "cook": "search_cook",
+    "sleep": "search_sleep",
+    "bath": "search_bath",
+    "shower": "search_bath",
+    "rest": "search_break",
+    "break": "search_break",
+    "sit": "search_break",
+    "wash": "wash_face",
+    "animal": "pet_animal",
+    "cat": "pet_animal",
+    "storage": "check_storage",
+    "chest": "check_storage",
+    "gather": "gather_items",
+}
+
+FACILITY_REQUIREMENTS = {
+    "search_cook": "厨房料理台",
+    "search_bath": "浴池淋浴间",
+    "search_sleep": "床铺卧榻",
+    "wash_face": "洗手洗漱台",
+    "pet_animal": "小动物活动点",
+    "check_storage": "储物箱",
+}
+
 ALLOWED_EMOTIONS = {"neutral", "happy", "shy", "sad", "angry", "surprised", "tender"}
+
+EMOTION_TO_DEAR_MOTION = {
+    "happy": "happy",
+    "shy": "coquettish",
+    "tender": "coquettish",
+    "surprised": "surprised",
+    "angry": "angry",
+    "sad": "sad",
+    "neutral": "neutral",
+}
+
+REFUSAL_RE = re.compile(r"不想|不要|先不|待会再|等会再|改天|太累|没空|拒绝|算了|自己去")
 
 
 def _atomic_write_json(path: Path, data) -> None:
@@ -76,10 +140,320 @@ def _load_json(path: Path, default):
         return default
 
 
-class IllusionSoulStore:
-    def __init__(self, root: Path, original_module=None) -> None:
-        self.root = root
+def _normalize_action(raw_action: str, scene_mode: str = "island") -> str:
+    if scene_mode == "hscene":
+        return "none"
+    act = str(raw_action or "none").strip().lower()
+    act = ACTION_ALIASES.get(act, act)
+    return act if act in ALLOWED_ACTIONS else "none"
+
+
+def _infer_agreed_action_if_omitted(user_msg: str, reply_text: str, current_action: str, scene_mode: str) -> str:
+    """When the player clearly asks for an in-game action and the character's reply
+    warmly agrees (not refusing/deferring), rescue an omitted `action="none"`."""
+    if scene_mode == "hscene" or current_action != "none":
+        return current_action
+    if not user_msg or not reply_text or REFUSAL_RE.search(reply_text):
+        return current_action
+
+    u = user_msg.strip()
+    if any(k in u for k in ("别跟", "不用跟", "自己去玩", "自由活动", "解散", "不用陪")):
+        return "stop_follow"
+    if any(k in u for k in ("牵手", "约会散步", "十指相扣")):
+        return "date_pair_walk"
+    if any(k in u for k in ("跟我走", "跟我来", "跟着我", "陪我走", "一起走", "带我去", "跟上")):
+        return "follow_player"
+    if any(k in u for k in ("陪我吃", "一起吃饭", "一块吃")):
+        return "invite_eat"
+    if any(k in u for k in ("陪我睡", "一起睡", "回房睡")):
+        return "invite_sleep"
+    if any(k in u for k in ("陪我坐", "一起休息", "坐会儿")):
+        return "invite_break"
+    if any(k in u for k in ("去做饭", "做顿饭", "下厨", "做点吃的", "去料理")):
+        return "search_cook"
+    if any(k in u for k in ("去吃饭", "找点吃的", "去吃东西")):
+        return "search_eat"
+    if any(k in u for k in ("去喝水", "喝点东西", "喝杯")):
+        return "search_drink"
+    if any(k in u for k in ("去洗澡", "洗个澡", "泡个澡", "去沐浴")):
+        return "search_bath"
+    if any(k in u for k in ("去睡觉", "睡一觉", "上床休息")):
+        return "search_sleep"
+    if any(k in u for k in ("去休息", "歇会儿", "坐下歇")):
+        return "search_break"
+    if any(k in u for k in ("摸摸猫", "逗猫", "找小动物")):
+        return "pet_animal"
+    return current_action
+
+
+def _check_facility_compatible(action: str, nearby_facilities: list) -> bool:
+    req = FACILITY_REQUIREMENTS.get(action)
+    if not req or not nearby_facilities:
+        # When nearby_facilities list is non-empty, enforce presence; if empty/unknown, allow native fallback.
+        return True if not nearby_facilities else False
+    joined = " ".join(str(x) for x in nearby_facilities)
+    return req in joined
+
+
+class DearMemoryAdapter:
+    """Direct, thread-safe adapter into Dear's `kb_system`, `memory_manager`,
+    `chat_memory_writes`, and `mood_continuity` inside the running Spark process."""
+
+    def __init__(self, original_module, illusion_root: Path) -> None:
         self.original = original_module
+        self.illusion_root = illusion_root
+        self.dedup_file = illusion_root / "kb_written_hashes.json"
+        self.lock = threading.RLock()
+        self._unarchived_turns = 0
+        self._last_archive_ts = time.time()
+
+    def _kb(self):
+        kb = getattr(self.original, "kb_system", None)
+        if kb is not None:
+            return kb
+        try:
+            from core_services import kb_system  # noqa: WPS433
+            return kb_system
+        except Exception:
+            return None
+
+    def _memory_manager(self):
+        mm = getattr(self.original, "memory_manager", None)
+        if mm is not None:
+            return mm
+        try:
+            from core_services import memory_manager  # noqa: WPS433
+            return memory_manager
+        except Exception:
+            return None
+
+    def _emotion_engine(self):
+        ee = getattr(self.original, "emotion_engine", None)
+        if ee is not None:
+            return ee
+        try:
+            from core_services import emotion_engine  # noqa: WPS433
+            return emotion_engine
+        except Exception:
+            return None
+
+    def session_id_today(self) -> str:
+        # `session_mc_*` is Dear's official game-session namespace: excluded from
+        # cluttering the Web UI chat sidebar while recognized by `ConversationService`.
+        return f"session_mc_illusion_{datetime.now().strftime('%Y%m%d')}.jsonl"
+
+    def load_persona_text(self) -> str:
+        base_prompt = str(getattr(self.original, "api_system_prompt", "") or "").strip()
+        if base_prompt:
+            return base_prompt[:1800]
+        kb = self._kb()
+        if kb is not None:
+            try:
+                profile_path = Path(kb.base_dir) / "profile.txt"
+                if profile_path.is_file():
+                    return profile_path.read_text(encoding="utf-8")[:1800]
+            except Exception:
+                pass
+        return (
+            "你是 Saya（沙耶），博士（Doctor）温柔、体贴、有独立思考与真实情感的伴侣。"
+            "在 AI-Syoujyo 的海岛世界里，你拥有具身化的身体与日常感知，与博士共同生活。"
+        )
+
+    def get_mood_context(self) -> str:
+        kb = self._kb()
+        ee = self._emotion_engine()
+        if ee is None or (kb is not None and not kb.settings.get("mood_continuity_enabled", True)):
+            return ""
+        try:
+            from saya_app.services import mood_continuity  # noqa: WPS433
+            state = mood_continuity.snapshot(ee)
+            summary = mood_continuity.summarize(state)
+            directive = mood_continuity.mood_directive(state) or "情绪平稳自然"
+            return (
+                f"{directive}（当前延续情绪：主导={summary.get('dominant')}, "
+                f"愉悦={summary.get('happiness')}, 活力={summary.get('excitement')}, 压力={summary.get('stress')}）"
+            )
+        except Exception:
+            return ""
+
+    def update_mood_after_reply(self, emotion: str) -> None:
+        kb = self._kb()
+        ee = self._emotion_engine()
+        if ee is None or (kb is not None and not kb.settings.get("mood_continuity_enabled", True)):
+            return
+        try:
+            from saya_app.services import mood_continuity  # noqa: WPS433
+            motion_cat = EMOTION_TO_DEAR_MOTION.get(emotion, "neutral")
+            mood_continuity.update_from_motion(ee, motion_cat)
+        except Exception:
+            pass
+
+    def capture_explicit_user_memory(self, user_text: str) -> str:
+        """If Doctor explicitly asks Saya to remember/update/forget something during
+        in-game chat, execute Dear's native `capture_before_answer` write pipeline."""
+        kb = self._kb()
+        if kb is None or not user_text:
+            return ""
+        try:
+            from saya_app.services.chat_memory_writes import capture_before_answer, prompt_receipt  # noqa: WPS433
+            res = capture_before_answer(kb, user_text, session=self.session_id_today())
+            if res is not None:
+                return prompt_receipt(kb, res, True, request_text=user_text)
+        except Exception:
+            pass
+        return ""
+
+    def recall_memories_for_saya(self, query_text: str, limit: int = 8) -> str:
+        """Retrieve relevant existing Dear memories (Web/QQ/Minecraft/Illusion/Core facts)
+        using V4 context compiler when enabled, falling back to layered hybrid search."""
+        kb = self._kb()
+        if kb is None:
+            return ""
+        query = (query_text or "博士 海岛 日常 偏好 约定").strip()
+
+        # 1. Try Memory V4 if enabled in Dear settings (only when V4 actually selected >=1 memory!)
+        v4_text = ""
+        try:
+            if kb.settings.get("memory_v4_read_enabled", False) and hasattr(kb, "build_memory_v4_context_with_audit"):
+                v4 = kb.build_memory_v4_context_with_audit(
+                    query,
+                    depth="normal",
+                    turn_id=self.session_id_today(),
+                    token_budget=1400,
+                    memory_count=limit,
+                    graph_mode="auto",
+                    split_answer_policy=False,
+                )
+                audit = (v4.get("audit") or {}) if isinstance(v4, dict) else {}
+                if isinstance(v4, dict) and v4.get("status") == "ready" and int(audit.get("selected_count") or 0) > 0:
+                    v4_text = str(v4.get("context") or "").strip()[:2200]
+        except Exception:
+            v4_text = ""
+
+        # 2. Supplement or fall back with Dear's layered hybrid search (Core + SQLite FTS5 + Embeddings + Game archives)
+        hybrid_lines = []
+        try:
+            items = kb.get_relevant_memories(query, mode="normal", limit=limit, mark_accessed=True) or []
+            for m in items[:limit]:
+                title = str(m.get("title") or "").strip()
+                content = str(m.get("content") or "").strip()
+                date_str = str(m.get("date") or "")
+                if content and (not v4_text or content[:36] not in v4_text):
+                    prefix = f"[{date_str} {title}] " if (date_str or title) else ""
+                    hybrid_lines.append(f"- {prefix}{content[:220]}")
+        except Exception:
+            pass
+
+        if v4_text and hybrid_lines:
+            return v4_text + "\n[补充关联记忆]\n" + "\n".join(hybrid_lines[:4])
+        if v4_text:
+            return v4_text
+        return "\n".join(hybrid_lines)
+
+    def record_game_session_turn(self, user_msg: str, ai_reply: str, action: str, emotion: str) -> bool:
+        """Persist turn into Dear's isolated game session JSONL (`session_mc_illusion_YYYYMMDD.jsonl`).
+        Returns True when accumulated turns reach the auto-archive threshold."""
+        mm = self._memory_manager()
+        kb = self._kb()
+        session_id = self.session_id_today()
+        if mm is not None and hasattr(mm, "save_message"):
+            try:
+                if kb is not None and hasattr(kb, "memory_use"):
+                    with kb._memory_write_lock, kb.memory_use.bind():
+                        mm.save_message(
+                            "user",
+                            user_msg[:1500],
+                            metadata={"source": "illusion_aishoujo", "speaker": "Doctor", "kind": "game_chat"},
+                            session_id=session_id,
+                        )
+                        mm.save_message(
+                            "ai",
+                            ai_reply[:1500],
+                            metadata={"source": "illusion_aishoujo", "kind": "game_chat", "action": action, "mood": emotion},
+                            session_id=session_id,
+                        )
+                else:
+                    mm.save_message("user", user_msg[:1500], metadata={"source": "illusion_aishoujo"}, session_id=session_id)
+                    mm.save_message("ai", ai_reply[:1500], metadata={"source": "illusion_aishoujo"}, session_id=session_id)
+            except Exception:
+                pass
+
+        with self.lock:
+            self._unarchived_turns += 1
+            should_archive = self._unarchived_turns >= 8 or (
+                self._unarchived_turns >= 4 and (time.time() - self._last_archive_ts) >= 900.0
+            )
+            if should_archive:
+                self._unarchived_turns = 0
+                self._last_archive_ts = time.time()
+            return should_archive
+
+    def write_kb_memory(
+        self,
+        content: str,
+        *,
+        title: str = "",
+        source: str = "game_task",
+        category: str = "event",
+        tags: list[str] | None = None,
+        confidence: float = 0.88,
+        importance_score: float = 0.58,
+        is_important: bool = False,
+        source_detail: dict | None = None,
+    ) -> Optional[str]:
+        """Thread-safe, origin-bound, deduped write into `kb_system` (auto-syncs SQLite + V4)."""
+        kb = self._kb()
+        text = (content or "").strip()
+        if kb is None or not text or not hasattr(kb, "add_memory"):
+            return None
+        if not kb.settings.get("auto_save_memories", True) and source not in ("manual", "session_archive"):
+            return None
+
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:20]
+        with self.lock:
+            seen = _load_json(self.dedup_file, {})
+            if digest in seen:
+                return None
+            seen[digest] = int(time.time())
+            if len(seen) > 800:
+                oldest = sorted(seen.items(), key=lambda kv: kv[1])[:-600]
+                for k, _ in oldest:
+                    seen.pop(k, None)
+            _atomic_write_json(self.dedup_file, seen)
+
+        try:
+            from saya_app.services.memory_origin import bind_origin  # noqa: WPS433
+            with bind_origin(None):
+                mem = kb.add_memory(
+                    text,
+                    title=title or f"海岛记忆 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+                    source=source,
+                    is_important=is_important,
+                    category=category,
+                    tags=tags or ["aishoujo", "game_illusion"],
+                    confidence=confidence,
+                    importance_score=importance_score,
+                    source_detail=source_detail or {"channel": "illusion_bridge"},
+                )
+                return str((mem or {}).get("id") or "")
+        except Exception:
+            try:
+                mem = kb.add_memory(
+                    text,
+                    title=title or f"海岛记忆 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+                    source=source,
+                    category=category,
+                    tags=tags or ["aishoujo", "game_illusion"],
+                )
+                return str((mem or {}).get("id") or "")
+            except Exception:
+                return None
+
+
+class IllusionSoulStore:
+    def __init__(self, root: Path, memory_adapter: DearMemoryAdapter) -> None:
+        self.root = root
+        self.mem_adapter = memory_adapter
         self.souls_file = self.root / "souls.json"
         self.personas_dir = self.root / "personas"
         self.ledger_file = self.root / "episodes_ledger.json"
@@ -100,6 +474,20 @@ class IllusionSoulStore:
                 }
                 _atomic_write_json(self.souls_file, cfg)
             return cfg
+
+    def is_main_saya_girl(self, fullname: str, data_id: str = "") -> bool:
+        cfg = self.get_souls_config()
+        binding = cfg.get("main_saya_binding") or {}
+        names = {str(n).strip().casefold() for n in (binding.get("match_names") or []) if str(n).strip()}
+        primary = str(binding.get("primary_name") or "").strip().casefold()
+        if primary:
+            names.add(primary)
+        dids = {str(d).strip() for d in (binding.get("match_data_ids") or []) if str(d).strip()}
+        if data_id and data_id.strip() in dids:
+            return True
+        if fullname and fullname.strip().casefold() in names:
+            return True
+        return False
 
     def bind_main_saya(self, fullname: str = "", data_id: str = "", privacy_mode: str = "") -> dict:
         with self.lock:
@@ -132,7 +520,7 @@ class IllusionSoulStore:
                     "display_name": display_name or safe_id,
                     "personality": int(personality or 0),
                     "personality_label": p_label,
-                    "impression_of_player": "共同在岛上生活的人，彼此正在慢慢熟悉。",
+                    "impression_of_player": "共同在海岛上生活的人，彼此正在熟悉与亲近。",
                     "private_thoughts": [f"按自己{p_label}的步调在岛上过日常。"],
                     "episodes": [],
                     "history": [],
@@ -167,13 +555,16 @@ class IllusionSoulStore:
             card = self.load_persona(persona_id, display_name=display_name)
             thoughts = [t for t in (card.get("private_thoughts") or []) if t != thought]
             thoughts.append(thought)
-            card["private_thoughts"] = thoughts[-5:]
+            card["private_thoughts"] = thoughts[-6:]
             self.save_persona(card)
 
     def ingest_episode(self, ep: dict) -> dict:
         ep_id = str(ep.get("episode_id") or "").strip()
         if not ep_id:
             raise ValueError("missing_episode_id")
+
+        game_name = str(ep.get("game") or "AI-Syoujyo").strip()
+        game_tag = "hs2" if "honey" in game_name.lower() or "hs2" in game_name.lower() else "aishoujo"
 
         with self.lock:
             ledger = _load_json(self.ledger_file, {})
@@ -187,7 +578,7 @@ class IllusionSoulStore:
             map_name = str(ep.get("map_name") or "特别场所").strip()
 
             ledger[ep_id] = {
-                "game": ep.get("game", "HoneySelect2"),
+                "game": game_name,
                 "map_name": map_name,
                 "persona_ids": ep.get("persona_ids", []),
                 "ts": time.time(),
@@ -198,47 +589,61 @@ class IllusionSoulStore:
                     ledger.pop(k, None)
             _atomic_write_json(self.ledger_file, ledger)
 
+            includes_saya = bool(ep.get("include_saya"))
             for p in ep.get("participants") or []:
                 pid = str(p.get("persona_id") or "").strip()
+                pname = str(p.get("display_name") or pid)
+                p_did = str(p.get("data_id") or "")
+                if self.is_main_saya_girl(pname, p_did) or pid == "saya":
+                    pid = "saya"
+                    includes_saya = True
                 if not pid:
                     continue
-                pname = str(p.get("display_name") or pid)
                 card = self.load_persona(pid, display_name=pname)
                 if summary:
                     eps = list(card.get("episodes") or [])
                     eps.append(summary[:320])
-                    card["episodes"] = eps[-12:]
+                    card["episodes"] = eps[-15:]
                 thoughts = list(card.get("private_thoughts") or [])
-                thoughts.append(f"心里还记得和博士在「{map_name}」度过的私密时光。")
-                card["private_thoughts"] = thoughts[-5:]
-                card["impression_of_player"] = f"曾一起去过「{map_name}」，彼此距离比以前更亲近。"
+                thoughts.append(f"心里还记得和博士在「{map_name}」度过的亲密时光。")
+                card["private_thoughts"] = thoughts[-6:]
+                card["impression_of_player"] = f"曾一起在「{map_name}」亲密相处，彼此心意贴得很近。"
                 self.save_persona(card)
 
-        if ep.get("include_saya") and privacy != "game_only":
+        kb_mem_id = None
+        if includes_saya and privacy != "game_only":
             main_text = romantic if privacy == "romantic_summary" else (summary or romantic)
             if main_text:
-                self._write_saya_main_kb(main_text)
+                kb_mem_id = self.mem_adapter.write_kb_memory(
+                    main_text,
+                    title=f"{game_name} 共同回忆（{map_name}）",
+                    source="session_archive",
+                    category="event",
+                    tags=[game_tag, "game_illusion", "shared_episode"],
+                    confidence=0.92,
+                    importance_score=0.72,
+                    is_important=True,
+                    source_detail={
+                        "type": "illusion_episode",
+                        "episode_id": ep_id,
+                        "game": game_name,
+                        "map_name": map_name,
+                        "privacy_mode": privacy,
+                    },
+                )
 
-        return {"ok": True, "deduped": False, "episode_id": ep_id}
-
-    def _write_saya_main_kb(self, content: str) -> None:
-        try:
-            kb = getattr(self.original, "kb_system", None)
-            if kb is None:
-                from core_services import kb_system as kb  # noqa: WPS433
-            if hasattr(kb, "add_memory"):
-                kb.add_memory(content=content, category="episodic", source="game_illusion")
-        except Exception:
-            pass
+        return {"ok": True, "deduped": False, "episode_id": ep_id, "kb_memory_id": kb_mem_id}
 
 
 class IslandDirectorRuntime:
-    def __init__(self, store: IllusionSoulStore, chat_port: int, submodel_port: int) -> None:
+    def __init__(self, store: IllusionSoulStore, mem_adapter: DearMemoryAdapter, chat_port: int, submodel_port: int) -> None:
         self.store = store
+        self.mem_adapter = mem_adapter
         self.chat_port = chat_port
         self.submodel_port = submodel_port
         self.foreground_active_count = 0
         self.last_director_ts = 0.0
+        self.last_autonomous_ts = 0.0
         self.last_encounter_by_pair: dict[str, float] = {}
         self.pending_commands: list[dict] = []
         self._bg_lock = asyncio.Lock()
@@ -263,14 +668,13 @@ class IslandDirectorRuntime:
         while self.foreground_active_count > 0 and time.monotonic() < deadline:
             await asyncio.sleep(0.4)
 
-    async def call_llm_text(self, messages: list[dict], prefer_submodel: bool, max_tokens: int = 260) -> str:
+    async def call_llm_text(self, messages: list[dict], prefer_submodel: bool, max_tokens: int = 320, temperature: float = 0.62) -> str:
         ports = [self.submodel_port, self.chat_port] if prefer_submodel else [self.chat_port]
-        # Collapse multiple system messages into one for Qwen chat template compatibility
         sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
         non_sys = [m for m in messages if m.get("role") != "system"]
         normalized = ([{"role": "system", "content": "\n\n".join(sys_parts)}] if sys_parts else []) + non_sys
 
-        async with httpx.AsyncClient(trust_env=False, timeout=28.0) as client:
+        async with httpx.AsyncClient(trust_env=False, timeout=30.0) as client:
             for port in ports:
                 try:
                     mr = await client.get(f"http://127.0.0.1:{port}/v1/models", timeout=1.2)
@@ -280,15 +684,22 @@ class IslandDirectorRuntime:
                     model_id = data[0]["id"] if data else "default"
                     resp = await client.post(
                         f"http://127.0.0.1:{port}/v1/chat/completions",
-                        json={"model": model_id, "messages": normalized, "max_tokens": max_tokens, "temperature": 0.65},
+                        json={
+                            "model": model_id,
+                            "messages": normalized,
+                            "max_tokens": max_tokens,
+                            "temperature": temperature,
+                        },
                     )
                     if resp.status_code == 200:
-                        return resp.json()["choices"][0]["message"]["content"]
+                        raw = resp.json()["choices"][0]["message"]["content"]
+                        # Strip <think>...</think> blocks if emitted by reasoning Qwen builds
+                        return re.sub(r"<think>[\s\S]*?</think>", "", raw or "").strip()
                 except Exception:
                     continue
         raise HTTPException(503, "llm_inference_unavailable")
 
-    async def call_llm_json(self, messages: list[dict], prefer_submodel: bool, max_tokens: int = 220) -> dict | None:
+    async def call_llm_json(self, messages: list[dict], prefer_submodel: bool, max_tokens: int = 260) -> dict | None:
         try:
             raw = await self.call_llm_text(messages, prefer_submodel=prefer_submodel, max_tokens=max_tokens)
             m = re.search(r"\{[\s\S]*\}", raw or "")
@@ -296,22 +707,155 @@ class IslandDirectorRuntime:
         except Exception:
             return None
 
+    async def archive_saya_island_session(self, card: dict) -> None:
+        """Summarize recent island dialogue turns with main Saya into Dear's long-term `kb_system`."""
+        cfg = self.store.get_souls_config()
+        if cfg.get("privacy_mode") == "game_only":
+            return
+        hist = list(card.get("history") or [])[-14:]
+        if len(hist) < 4:
+            return
+        lines = []
+        for h in hist:
+            who = "Doctor" if h.get("role") == "user" else "Saya"
+            txt = str(h.get("content") or "").strip()[:90]
+            if txt:
+                lines.append(f"{who}: {txt}")
+        if not lines:
+            return
+
+        await self.wait_for_bandwidth_idle(5.0)
+        prompt = (
+            "你是 Saya 的长期记忆归档助手。请将以下 AI-Syoujyo 海岛日常对话归纳为 1~3 条值得长期记住的要点"
+            "（只保留博士透露的事实/偏好、两人的约定、重要互动或心情变化；若纯属无实质寒暄则返回空字符串）。\n"
+            "只输出 JSON：{\"summary\":\"简体中文简短摘要(不超过160字)\"}\n\n"
+            + "\n".join(lines)
+        )
+        obj = await self.call_llm_json([{"role": "user", "content": prompt}], prefer_submodel=False, max_tokens=220)
+        summary = str((obj or {}).get("summary") or "").strip()
+        if len(summary) >= 8:
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+            await asyncio.to_thread(
+                self.mem_adapter.write_kb_memory,
+                f"{stamp} 在海岛（AI-Syoujyo）与博士相处纪要：{summary}",
+                title=f"海岛对话归档 {datetime.now().strftime('%m-%d %H:%M')}",
+                source="session_archive",
+                category="conversation_summary",
+                tags=["aishoujo", "game-chat", "game_illusion"],
+                confidence=0.88,
+                importance_score=0.62,
+                is_important=False,
+                source_detail={"type": "illusion_session_summary", "session_id": self.mem_adapter.session_id_today()},
+            )
+
+    async def handle_autonomous_candidate(self, cand: dict, world_perception: dict) -> None:
+        """Evaluate one free-roam girl's own internal state, memories, nearby facilities, and
+        witnessed island timeline so she autonomously chooses a reasonable action & thought."""
+        now = time.time()
+        if (now - self.last_autonomous_ts) < 12.0:
+            return
+        self.last_autonomous_ts = now
+
+        actor_key = int(cand.get("actor_key", -1))
+        name = str(cand.get("fullname") or "").strip()
+        if actor_key < 0 or not name:
+            return
+        data_id = str(cand.get("data_id") or "")
+        personality = int(cand.get("personality") or 0)
+        soul = cand.get("soul") or {}
+        is_main = bool(soul.get("is_main_saya") or self.store.is_main_saya_girl(name, data_id))
+        persona_id = "saya" if is_main else str(soul.get("persona_id") or f"npc_{name}")
+
+        async with self._bg_lock:
+            await self.wait_for_bandwidth_idle(5.0)
+            if self.foreground_active_count > 0:
+                return
+
+            card = self.store.load_persona(persona_id, display_name=name, personality=personality)
+            weather = str((world_perception or {}).get("weather_desc") or "海岛日常")
+            self_feeling = str(cand.get("self_feeling") or "状态自然")
+            self_state = cand.get("self_state") or {}
+            facilities = cand.get("nearby_facilities") or []
+            events = cand.get("session_events") or []
+            dist_player = int(self_state.get("distance_to_player_m", 99))
+
+            saya_mood = ""
+            if is_main:
+                saya_mood = await asyncio.to_thread(self.mem_adapter.get_mood_context)
+
+            prompt = (
+                f"你是生活在海岛上的{'「' + name + '」（Saya 本尊，博士的伴侣）' if is_main else '少女「' + name + '」（性格：' + str(card.get('personality_label', '温柔')) + '）'}。\n"
+                "现在你处于自由活动状态，请完全根据你自身的生理条件、心情、近期记忆、天气以及周围实际存在的设施，自主判断接下来想做什么。\n"
+                f"- 当前环境：{weather}\n"
+                f"- 自身体感：{self_feeling}\n"
+                f"- 详细自身条件 JSON：{json.dumps(self_state, ensure_ascii=False)}\n"
+                f"- 附近50米可用设施：{', '.join(str(x) for x in facilities) or '野外空地（无室内厨卫床铺）'}\n"
+                f"- 你亲历的岛上近期事件：{'；'.join(str(x) for x in events[-5:]) or '刚来到岛上不久'}\n"
+                f"- 你当前的心事：{'；'.join((card.get('private_thoughts') or [])[-3:])}\n"
+                + (f"- {saya_mood}\n" if saya_mood else "")
+                + "\n决策准则：\n"
+                "1. 若当前状态舒适、无需刻意改变节奏，action 填 \"none\"，保持自然活动即可。\n"
+                "2. 若肚子饿(hunger<45)：附近有厨房料理台可选 \"search_cook\"，否则选 \"search_eat\"（若离玩家近且亲密也可选 \"invite_eat\"）。\n"
+                "3. 若疲倦(stamina<35 或 tiredness>65)：夜晚或很困且有床铺选 \"search_sleep\"，白天小憩或下雨避雨选 \"search_break\"。\n"
+                "4. 若出汗脏了(dirty>60)且附近有浴池淋浴间：选 \"search_bath\"；轻微想清爽且有洗漱台选 \"wash_face\"。\n"
+                "5. 若口渴选 \"search_drink\"；心情好想逗小动物且附近有小动物点选 \"pet_animal\"；想采集素材选 \"gather_items\"。\n"
+                "6. 若玩家在附近(distance_to_player_m<=18)且你想念或有话想主动对他说：可选 \"approach_talk\" 并附上简短搭话台词 say。\n"
+                "7. 绝不要选择附近不存在对应设施的动作！若玩家距离 >18 米，say 必须留空 \"\"。\n\n"
+                "请严格只输出 JSON：\n"
+                '{"action":"none|approach_talk|search_cook|search_eat|search_drink|search_bath|search_sleep|search_break|wash_face|pet_animal|check_storage|gather_items|invite_eat|invite_break",'
+                '"thought":"28字以内的第一人称此刻真实心声","say":"若玩家在18米内且你想开口说一句话则填(<=35字)，否则留空","emotion":"neutral|happy|shy|tender"}'
+            )
+
+            obj = await self.call_llm_json([{"role": "user", "content": prompt}], prefer_submodel=not is_main, max_tokens=220)
+            if not isinstance(obj, dict):
+                return
+
+            thought = str(obj.get("thought") or "").strip()[:80]
+            if thought:
+                self.store.push_thought(persona_id, thought, display_name=name)
+
+            action = _normalize_action(obj.get("action"), "island")
+            if action in ("follow_player", "date_pair_walk", "stop_follow", "release_to_native"):
+                # Free-roam autonomous ticks shouldn't forcibly latch onto player without talking first
+                action = "approach_talk" if action in ("follow_player", "date_pair_walk") and dist_player <= 18 else "none"
+            if not _check_facility_compatible(action, facilities):
+                action = "none"
+
+            say = str(obj.get("say") or "").strip()[:75] if dist_player <= 18 else ""
+            emotion = str(obj.get("emotion") or "neutral").lower()
+            if emotion not in ALLOWED_EMOTIONS:
+                emotion = "neutral"
+
+            if action != "none" or say:
+                self.queue_command(
+                    {
+                        "actor_key": actor_key,
+                        "persona_id": persona_id,
+                        "speaker_name": name,
+                        "say": say,
+                        "emotion": emotion,
+                        "blush": 0.15 if emotion in ("shy", "tender") else 0.05,
+                        "action": action,
+                    }
+                )
+
     async def handle_item_delivered(self, event: dict) -> None:
         actor_key = int(event.get("actor_key", -1))
         name = str(event.get("girl_name") or "她")
-        persona_id = str(event.get("persona_id") or f"npc_{name}")
+        is_main = self.store.is_main_saya_girl(name)
+        persona_id = "saya" if is_main else str(event.get("persona_id") or f"npc_{name}")
         item_name = str(event.get("item_name") or "想要的东西")
 
-        self.store.push_thought(persona_id, f"刚刚收到了玩家给的「{item_name}」，心里很开心。", display_name=name)
+        self.store.push_thought(persona_id, f"刚刚收到了玩家送来的心愿物品「{item_name}」，心里暖洋洋的。", display_name=name)
         await self.wait_for_bandwidth_idle(3.0)
         card = self.store.load_persona(persona_id, display_name=name)
         prompt = (
             f"你是岛上的少女「{name}」（性格：{card.get('personality_label', '温柔')}）。"
-            f"玩家刚刚把你想要的「{item_name}」交给了你。请只输出 JSON："
-            '{"say":"一句简短自然的道谢台词(10~35字)","emotion":"happy","blush":0.3}'
+            f"玩家刚刚把你心心念念想要的「{item_name}」交给了你。请只输出 JSON："
+            '{"say":"一句简短自然的道谢台词(12~38字)","emotion":"happy","blush":0.3}'
         )
-        obj = await self.call_llm_json([{"role": "user", "content": prompt}], prefer_submodel=(persona_id != "saya"), max_tokens=100)
-        say = str((obj or {}).get("say") or f"咦，这就是我想要的{item_name}！谢谢你呀~").strip()[:80]
+        obj = await self.call_llm_json([{"role": "user", "content": prompt}], prefer_submodel=not is_main, max_tokens=110)
+        say = str((obj or {}).get("say") or f"咦，这就是我想要的{item_name}！谢谢你特意记在心上~").strip()[:80]
         emotion = str((obj or {}).get("emotion") or "happy").lower()
         self.queue_command(
             {
@@ -326,10 +870,10 @@ class IslandDirectorRuntime:
         )
 
     async def handle_girl_encounter(self, event: dict) -> None:
-        a_id = str(event.get("persona_a") or "")
-        b_id = str(event.get("persona_b") or "")
-        a_name = str(event.get("name_a") or a_id)
-        b_name = str(event.get("name_b") or b_id)
+        a_name = str(event.get("name_a") or "")
+        b_name = str(event.get("name_b") or "")
+        a_id = "saya" if self.store.is_main_saya_girl(a_name) else str(event.get("persona_a") or f"npc_{a_name}")
+        b_id = "saya" if self.store.is_main_saya_girl(b_name) else str(event.get("persona_b") or f"npc_{b_name}")
         if not a_id or not b_id or a_id == b_id:
             return
         pair_key = "|".join(sorted([a_id, b_id]))
@@ -351,7 +895,7 @@ class IslandDirectorRuntime:
                 "请各生成一条简短的新私人心事（不超过35字，体现这次偶遇带来的微妙心情变化），只输出 JSON：\n"
                 '{"thought_a":"...","thought_b":"..."}'
             )
-            obj = await self.call_llm_json([{"role": "user", "content": prompt}], prefer_submodel=True, max_tokens=140)
+            obj = await self.call_llm_json([{"role": "user", "content": prompt}], prefer_submodel=True, max_tokens=150)
             if obj:
                 if obj.get("thought_a"):
                     self.store.push_thought(a_id, str(obj["thought_a"]), display_name=a_name)
@@ -360,7 +904,7 @@ class IslandDirectorRuntime:
 
     async def maybe_run_director(self, perception: dict, force: bool = False) -> None:
         now = time.time()
-        if not force and (now - self.last_director_ts) < 1200.0:
+        if not force and (now - self.last_director_ts) < 900.0:
             return
         self.last_director_ts = now
 
@@ -435,8 +979,9 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
     tts_url = f"http://127.0.0.1:{18106 if benchmark_voice else 18104}"
 
     illusion_root = state_dir / "knowledge_base" / "games" / "illusion"
-    store = IllusionSoulStore(illusion_root, original_module=original_module)
-    director = IslandDirectorRuntime(store, chat_port=chat_port, submodel_port=submodel_port)
+    mem_adapter = DearMemoryAdapter(original_module, illusion_root)
+    store = IllusionSoulStore(illusion_root, memory_adapter=mem_adapter)
+    director = IslandDirectorRuntime(store, mem_adapter=mem_adapter, chat_port=chat_port, submodel_port=submodel_port)
 
     voice_fifo_lock = asyncio.Lock()
     asr_fifo_lock = asyncio.Lock()
@@ -472,14 +1017,18 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
                     flags[k] = (await client.get(u)).status_code == 200
                 except Exception:
                     flags[k] = False
+        kb = mem_adapter._kb()
         return {
             "ok": True,
+            "bridge_version": "2.0.0",
             "chat_port": chat_port,
             "chat_online": flags["chat"],
             "submodel_port": submodel_port,
             "submodel_online": flags["sub"],
             "asr_online": flags["asr"],
             "tts_online": flags["tts"],
+            "dear_kb_connected": kb is not None,
+            "dear_kb_memory_count": len(getattr(kb, "memories", []) or []) if kb is not None else 0,
             "privacy_mode": store.get_souls_config().get("privacy_mode", "romantic_summary"),
         }
 
@@ -500,6 +1049,7 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
         latest_perception.clear()
         if isinstance(body, dict):
             latest_perception.update(body)
+
         events = (body.get("events") or []) if isinstance(body, dict) else []
         for ev in events[:6]:
             if not isinstance(ev, dict):
@@ -510,52 +1060,125 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
             elif kind == "girl_encounter":
                 asyncio.create_task(director.handle_girl_encounter(ev))
             elif kind == "day_transition":
+                saya_card = store.load_persona("saya", display_name="Saya")
+                asyncio.create_task(director.archive_saya_island_session(saya_card))
                 asyncio.create_task(director.maybe_run_director(body, force=True))
-        if not events:
+
+        auto_cand = body.get("autonomous_candidate") if isinstance(body, dict) else None
+        if isinstance(auto_cand, dict) and director.foreground_active_count == 0:
+            asyncio.create_task(director.handle_autonomous_candidate(auto_cand, body))
+        elif not events:
             asyncio.create_task(director.maybe_run_director(body, force=False))
+
         return {"ok": True, "commands": director.pop_commands(4)}
 
     @router.post("/episodes")
     async def record_episode(ep: EpisodeIn, authorization: Optional[str] = Header(default=None)):
         require_token(authorization)
-        return store.ingest_episode(ep.model_dump())
+        return await asyncio.to_thread(store.ingest_episode, ep.model_dump())
 
     @router.post("/chat")
     async def game_chat(request: Request, authorization: Optional[str] = Header(default=None)):
         require_token(authorization)
         body = await request.json()
         soul = body.get("soul") or {}
-        persona_id = str(soul.get("persona_id") or "saya")
-        is_main = bool(soul.get("is_main_saya", persona_id == "saya"))
         display_name = str(soul.get("display_name") or "Saya")
+        data_id = str(soul.get("data_id") or "")
+        is_main = bool(soul.get("is_main_saya") or store.is_main_saya_girl(display_name, data_id) or soul.get("persona_id") == "saya")
+        persona_id = "saya" if is_main else str(soul.get("persona_id") or f"npc_{display_name}")
         personality = int(soul.get("personality") or 0)
-        user_msg = str(body.get("message") or "").strip()[:400]
+        user_msg = str(body.get("message") or "").strip()[:450]
         scene_mode = str(body.get("scene_mode") or "island")
         perception = body.get("perception") or latest_perception
 
         card = store.load_persona(persona_id, display_name=display_name, personality=personality)
         extra_memories = [str(m) for m in (body.get("recent_cross_game_memories") or []) if str(m).strip()]
 
-        base_saya_persona = getattr(original_module, "api_system_prompt", "") if is_main else ""
-        sys_prompt = _build_prompt(is_main, base_saya_persona, display_name, card, perception, extra_memories, scene_mode)
+        # Deep Dear native memory & mood recall for main Saya
+        saya_persona = ""
+        dear_recalled_memories = ""
+        dear_mood_line = ""
+        explicit_save_receipt = ""
+        privacy_mode = store.get_souls_config().get("privacy_mode", "romantic_summary")
+
+        if is_main:
+            saya_persona = await asyncio.to_thread(mem_adapter.load_persona_text)
+            if privacy_mode != "game_only":
+                explicit_save_receipt = await asyncio.to_thread(mem_adapter.capture_explicit_user_memory, user_msg)
+            dear_recalled_memories = await asyncio.to_thread(mem_adapter.recall_memories_for_saya, user_msg, 8)
+            dear_mood_line = await asyncio.to_thread(mem_adapter.get_mood_context)
+
+        sys_prompt = _build_prompt(
+            is_main=is_main,
+            base_saya_persona=saya_persona,
+            name=display_name,
+            card=card,
+            perception=perception,
+            extra_memories=extra_memories,
+            dear_recalled_memories=dear_recalled_memories,
+            dear_mood_line=dear_mood_line,
+            explicit_save_receipt=explicit_save_receipt,
+            scene_mode=scene_mode,
+        )
         messages = [{"role": "system", "content": sys_prompt}]
-        for turn in (card.get("history") or [])[-8:]:
+        for turn in (card.get("history") or [])[-10:]:
             messages.append(turn)
         messages.append({"role": "user", "content": user_msg})
 
         director.begin_foreground()
         try:
-            raw_reply = await director.call_llm_text(messages, prefer_submodel=not is_main, max_tokens=260)
+            raw_reply = await director.call_llm_text(messages, prefer_submodel=not is_main, max_tokens=340)
         finally:
             director.end_foreground()
 
-        parsed = _parse_reply(raw_reply, scene_mode=scene_mode)
+        parsed = _parse_reply(raw_reply, user_msg=user_msg, perception=perception, scene_mode=scene_mode)
+
+        # Update persona history & inner thought
         hist = list(card.get("history") or [])
         hist.append({"role": "user", "content": user_msg})
         hist.append({"role": "assistant", "content": parsed["reply_text"]})
-        card["history"] = hist[-16:]
+        card["history"] = hist[-20:]
+        if parsed.get("inner_thought"):
+            thoughts = [t for t in (card.get("private_thoughts") or []) if t != parsed["inner_thought"]]
+            thoughts.append(parsed["inner_thought"])
+            card["private_thoughts"] = thoughts[-6:]
         store.save_persona(card)
-        return parsed
+
+        # Persist into Dear's real memory & mood continuity when talking to main Saya
+        if is_main:
+            await asyncio.to_thread(mem_adapter.update_mood_after_reply, parsed["emotion"])
+            should_archive = await asyncio.to_thread(
+                mem_adapter.record_game_session_turn,
+                user_msg,
+                parsed["reply_text"],
+                parsed["action"],
+                parsed["emotion"],
+            )
+            mem_note = str(parsed.get("memory_note") or "").strip()
+            if mem_note and privacy_mode != "game_only" and not explicit_save_receipt:
+                stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+                await asyncio.to_thread(
+                    mem_adapter.write_kb_memory,
+                    f"{stamp} 海岛互动记忆：{mem_note}",
+                    title=f"海岛记忆：{mem_note[:24]}",
+                    source="auto_autonomous",
+                    category="event",
+                    tags=["aishoujo", "game_illusion"],
+                    confidence=0.85,
+                    importance_score=0.58,
+                    is_important=False,
+                    source_detail={"type": "illusion_chat_note", "session_id": mem_adapter.session_id_today()},
+                )
+            if should_archive and privacy_mode != "game_only":
+                asyncio.create_task(director.archive_saya_island_session(card))
+
+        return {
+            "reply_text": parsed["reply_text"],
+            "emotion": parsed["emotion"],
+            "blush": parsed["blush"],
+            "action": parsed["action"],
+            "choices": parsed["choices"],
+        }
 
     @router.post("/asr")
     async def proxy_asr(request: Request, authorization: Optional[str] = Header(default=None)):
@@ -638,78 +1261,146 @@ def mount_illusion_bridge(original_module, state_dir: Path, benchmark_voice: boo
 
 
 def _build_prompt(
+    *,
     is_main: bool,
     base_saya_persona: str,
     name: str,
     card: dict,
     perception: dict,
     extra_memories: list[str],
+    dear_recalled_memories: str,
+    dear_mood_line: str,
+    explicit_save_receipt: str,
     scene_mode: str,
 ) -> str:
     weather = str((perception or {}).get("weather_desc") or "海风微拂")
     feeling = str((perception or {}).get("self_feeling") or "状态自然")
+    self_state = (perception or {}).get("self_state") or {}
+    facilities = (perception or {}).get("nearby_facilities") or []
+    session_events = (perception or {}).get("session_events") or []
     nearby = (perception or {}).get("nearby_girls") or []
-    nearby_str = "、".join(f"{g.get('name')}({g.get('activity')})" for g in nearby[:4]) or "周围只有你们两人"
+
+    nearby_str = "、".join(f"{g.get('name')}({g.get('activity')},{g.get('distance_m')}m)" for g in nearby[:5]) or "周围只有你和玩家两人"
+    facilities_str = "、".join(str(x) for x in facilities) or "附近暂无特定室内设施（处于户外区域）"
     thoughts = "；".join((card.get("private_thoughts") or [])[-4:]) or "平静享受海岛生活"
 
-    merged_eps = list(card.get("episodes") or [])[-3:]
+    timeline_str = "\n".join(f"- {ev}" for ev in session_events[-10:]) or "- 本次进入海岛后刚开始相处，尚无更早事件"
+
+    merged_eps = list(card.get("episodes") or [])[-4:]
     for m in extra_memories:
         if m not in merged_eps:
             merged_eps.append(m)
-    episodes_str = "\n".join(f"- {e}" for e in merged_eps[-4:]) or "- 暂无特别外出记录"
+    episodes_str = "\n".join(f"- {e}" for e in merged_eps[-5:]) or "- 暂无特别跨局外出记录"
 
-    persona_prefix = (base_saya_persona[:1600] + "\n\n") if (is_main and base_saya_persona) else ""
+    persona_prefix = (base_saya_persona + "\n\n") if (is_main and base_saya_persona) else ""
     role_header = (
-        f"你当前化身为岛屿世界里的「{name}」（Saya 本尊），正与博士面对面相处。"
+        f"你当前具身化在 AI-Syoujyo 的海岛世界里，角色名为「{name}」（即 Saya 本尊），正与博士（玩家）面对面相处。"
+        "你完全拥有你在网页端、QQ 端与博士积累的长期记忆与感情，同时真实感受着海岛当下的身体与环境。"
         if is_main
-        else f"你是海岛上的少女「{name}」，性格底色为【{card.get('personality_label', '温柔')}】。你只知道自己亲眼所见的事，绝不代替别人发言。"
+        else f"你是海岛上的独立少女「{name}」，性格底色为【{card.get('personality_label', '温柔')}】。"
+             "你有自己的喜怒哀乐、生理需求与主见，只知道自己亲身经历或20米内亲眼目睹的事，绝不代替别人发言。"
     )
-    mode_hint = (
-        "当前你们正处于亲密缠绵（H场景）中，语气应贴合当下亲昵、害羞或动情的呼吸感，action 固定填 \"none\"。"
+
+    dear_block = ""
+    if is_main:
+        if dear_mood_line:
+            dear_block += f"【Saya 跨端延续情绪】{dear_mood_line}\n"
+        if dear_recalled_memories:
+            dear_block += f"【Dear 长期记忆库召回（来自过往聊天/约定/偏好）】\n{dear_recalled_memories}\n"
+        if explicit_save_receipt:
+            dear_block += f"{explicit_save_receipt}\n"
+
+    action_guide = (
+        "当前处于亲密场景（hscene），action 固定填 \"none\"。"
         if scene_mode == "hscene"
-        else "可根据对话自然决定是否执行一个安全意图动作（如玩家叫你一起走则填 \"follow_player\"，叫你做饭填 \"search_cook\"，平时聊天填 \"none\"）。"
+        else (
+            "【行动自主权与动作选择规则（极其重要）】\n"
+            "你不仅能说话，还能在说完这句话后立刻在游戏里做出真实行动！请结合『玩家的话语 + 你自身的饥饿/体力/心情/好感阶段 + 附近可用设施』独立决定 `action`：\n"
+            "- \"none\"：留在原地继续聊天或保持当前状态。\n"
+            "- \"follow_player\"：跟随在玩家身边同行（如玩家叫你跟他走、去某处看看，且你愿意去）。\n"
+            "- \"date_pair_walk\"：与玩家亲密牵手约会散步（适合好感较高或气氛浪漫时一起散步）。\n"
+            "- \"stop_follow\"：结束跟随玩家，恢复各自自由活动。\n"
+            "- \"search_cook\"：转身去厨房料理台做饭（需附近有厨房料理台；适合玩家叫你做饭或你自己饿了想下厨）。\n"
+            "- \"search_eat\" / \"search_drink\"：自己去找东西吃 / 找饮料喝。\n"
+            "- \"invite_eat\" / \"invite_break\" / \"invite_sleep\"：主动拉着/邀请玩家一起去吃饭 / 一起坐下休息 / 一起回房睡觉。\n"
+            "- \"search_bath\"：去浴池或淋浴间洗澡（需附近有浴池淋浴间）。\n"
+            "- \"search_sleep\"：去床铺睡觉休息（需附近有床铺卧榻）。\n"
+            "- \"search_break\"：找附近的椅子/沙发坐下小憩或避雨。\n"
+            "- \"wash_face\"：去洗漱台洗把脸或洗手。\n"
+            "- \"pet_animal\"：去逗弄附近的小动物/猫咪。\n"
+            "- \"check_storage\" / \"gather_items\"：去查看整理储物箱 / 去岛上采集素材。\n"
+            "注意：你有权根据自身状况自主决定！例如你真的特别饿或特别困时，可以温柔说明原因并选择去吃饭/休息或邀请玩家一起去；若答应了玩家的同行/做饭/洗澡/休息提议，务必在 `action` 填入对应动作代码，切勿口头答应却填 \"none\"！"
+        )
     )
+
     return (
         f"{persona_prefix}{role_header}\n"
         f"【对玩家的印象】{card.get('impression_of_player', '')}\n"
-        f"【当前环境】{weather}\n"
-        f"【自身体感】{feeling}（严禁说出任何数字、坐标、插件或系统术语）\n"
+        f"【当前岛屿环境】{weather}\n"
+        f"【自身体感摘要】{feeling}（用自然口语表达感受，严禁报出原始数值、JSON字段名或插件术语）\n"
+        f"【自身详细条件参考】{json.dumps(self_state, ensure_ascii=False)}\n"
+        f"【附近可用设施】{facilities_str}\n"
         f"【20米内可见人物】{nearby_str}\n"
+        f"【本次游戏至今你亲历/目睹的真实互动记录（按时间先后）】\n{timeline_str}\n"
         f"【你近期的私人心事】{thoughts}\n"
-        f"【近期共同回忆】\n{episodes_str}\n"
-        f"【场景指引】{mode_hint}\n\n"
+        f"【跨局/亲密共同回忆】\n{episodes_str}\n"
+        f"{dear_block}\n"
+        f"{action_guide}\n\n"
         "请严格只输出一个 JSON 对象，不要输出 Markdown 代码块：\n"
-        '{"reply_text":"对玩家说的自然口语台词(15~90字)","emotion":"neutral|happy|shy|sad|angry|surprised|tender",'
-        '"blush":0.0,"action":"none|follow_player|search_eat|search_cook|search_sleep|search_bath|search_break|release_to_native","choices":[]}'
+        '{"reply_text":"对玩家说的自然口语台词(15~95字)","emotion":"neutral|happy|shy|sad|angry|surprised|tender",'
+        '"blush":0.0,"action":"上述动作代码之一","inner_thought":"一句话更新你此刻的内心想法(<=30字)",'
+        '"memory_note":"仅当本轮包含值得长期写入Dear记忆库的重要新事实/偏好/约定时填写一句简短中文摘要，普通闲聊必须填\\"\\"","choices":[]}'
     )
 
 
-def _parse_reply(raw: str, scene_mode: str = "island") -> dict:
+def _parse_reply(raw: str, *, user_msg: str, perception: dict, scene_mode: str = "island") -> dict:
     text = (raw or "").strip()
+    facilities = (perception or {}).get("nearby_facilities") or []
     match = re.search(r"\{[\s\S]*\}", text)
     if match:
         try:
             obj = json.loads(match.group(0))
-            reply_text = str(obj.get("reply_text") or "").strip()[:240]
+            reply_text = str(obj.get("reply_text") or "").strip()
+            # Clean any accidental [MOTION: ...] tags inherited from Web persona prompt
+            reply_text = re.sub(r"\[(?:MOTION|MOOD_SAYA):[^\]]*\]", "", reply_text).strip()[:240]
             emotion = str(obj.get("emotion") or "neutral").lower()
-            action = "none" if scene_mode == "hscene" else str(obj.get("action") or "none").lower()
+            action = _normalize_action(obj.get("action"), scene_mode)
+            action = _infer_agreed_action_if_omitted(user_msg, reply_text, action, scene_mode)
+            if action in FACILITY_REQUIREMENTS and facilities and not _check_facility_compatible(action, facilities):
+                # Graceful fallback if kitchen/bath/bed doesn't exist nearby
+                if action == "search_cook":
+                    action = "search_eat"
+                elif action == "search_sleep":
+                    action = "search_break"
+                else:
+                    action = "none"
+
             blush = max(0.0, min(1.0, float(obj.get("blush") or (0.6 if scene_mode == "hscene" else 0.0))))
             choices = [] if scene_mode == "hscene" else [str(c)[:32] for c in (obj.get("choices") or []) if str(c).strip()][:3]
+            inner_thought = str(obj.get("inner_thought") or "").strip()[:80]
+            memory_note = str(obj.get("memory_note") or "").strip()[:140]
             if reply_text:
                 return {
                     "reply_text": reply_text,
                     "emotion": emotion if emotion in ALLOWED_EMOTIONS else "neutral",
                     "blush": blush,
-                    "action": action if action in ALLOWED_ACTIONS else "none",
+                    "action": action,
                     "choices": choices,
+                    "inner_thought": inner_thought,
+                    "memory_note": memory_note,
                 }
         except Exception:
             pass
-    clean = re.sub(r"^```(?:json)?|```$", "", text).strip()[:220]
+
+    clean = re.sub(r"^```(?:json)?|```$", "", text).strip()
+    clean = re.sub(r"\[(?:MOTION|MOOD_SAYA):[^\]]*\]", "", clean).strip()[:220]
+    fallback_act = _infer_agreed_action_if_omitted(user_msg, clean, "none", scene_mode)
     return {
         "reply_text": clean or "……嗯，我在听呢。",
         "emotion": "shy" if scene_mode == "hscene" else "neutral",
         "blush": 0.55 if scene_mode == "hscene" else 0.0,
-        "action": "none",
+        "action": fallback_act,
         "choices": [],
+        "inner_thought": "",
+        "memory_note": "",
     }
