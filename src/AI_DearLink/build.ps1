@@ -30,6 +30,7 @@ $references = @(
 
 $sources = @(
     (Join-Path $PSScriptRoot 'BridgeClient.cs')
+    (Join-Path $PSScriptRoot 'VoiceCoordinator.cs')
     (Join-Path $PSScriptRoot 'IslandEventJournal.cs')
     (Join-Path $PSScriptRoot 'PerceptionAndArbiter.cs')
     (Join-Path $PSScriptRoot 'HSceneLinkage.cs')

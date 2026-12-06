@@ -35,6 +35,10 @@ namespace DearLink.AI
         public string Emotion = "neutral";
         public float Blush;
         public string Action = "none";
+        public string AudioUrl;
+        public string SwitchFocusTo;
+        public string SwitchReason;
+        public AudioClip DecodedClip;
     }
 
     internal sealed class BridgeStatusSnapshot
@@ -93,6 +97,16 @@ namespace DearLink.AI
     internal static class BridgeClient
     {
         private static string outboxFallbackDir;
+        internal static BridgeStatusSnapshot LatestStatus = new BridgeStatusSnapshot();
+        private static float nextAutoStatusPollUnscaled;
+
+        internal static void PollStatusPeriodically()
+        {
+            if (Time.unscaledTime < nextAutoStatusPollUnscaled)
+                return;
+            nextAutoStatusPollUnscaled = Time.unscaledTime + 15f;
+            FetchStatusAsync(null);
+        }
 
         internal static string BaseUrl
         {
@@ -129,6 +143,7 @@ namespace DearLink.AI
                 BridgeStatusSnapshot snap = ParseStatus(resp);
                 MainThreadDispatcher.Enqueue(() =>
                 {
+                    LatestStatus = snap;
                     if (onDone != null)
                         onDone(snap);
                 });
@@ -150,8 +165,11 @@ namespace DearLink.AI
                 string name = ExtractJsonString(resp ?? string.Empty, "main_saya_name");
                 MainThreadDispatcher.Enqueue(() =>
                 {
+                    string resolved = string.IsNullOrEmpty(name) ? fullname : name;
+                    if (ok && LatestStatus != null)
+                        LatestStatus.MainSayaName = resolved;
                     if (onDone != null)
-                        onDone(ok, string.IsNullOrEmpty(name) ? fullname : name);
+                        onDone(ok, resolved);
                 });
             });
         }
@@ -165,6 +183,7 @@ namespace DearLink.AI
                 BridgeStatusSnapshot snap = ParseStatus(resp);
                 MainThreadDispatcher.Enqueue(() =>
                 {
+                    LatestStatus = snap;
                     if (onDone != null)
                         onDone(snap);
                 });
@@ -275,12 +294,42 @@ namespace DearLink.AI
             string url = BaseUrl + "/perception";
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string resp = PostJson(url, snapshotJson, 5000);
+                string resp = PostJson(url, snapshotJson, 8000);
                 if (string.IsNullOrEmpty(resp))
                     return;
                 List<DownwardCommand> cmds = ParseCommands(resp);
-                if (cmds.Count > 0 && onCommands != null)
-                    MainThreadDispatcher.Enqueue(() => onCommands(cmds));
+                if (cmds.Count == 0 || onCommands == null)
+                    return;
+
+                List<float[]> pcmList = new List<float[]>(cmds.Count);
+                List<int> rateList = new List<int>(cmds.Count);
+                for (int i = 0; i < cmds.Count; i++)
+                {
+                    float[] samples = null;
+                    int rate = 24000;
+                    if (!string.IsNullOrEmpty(cmds[i].AudioUrl))
+                    {
+                        byte[] wav = GetBytes(cmds[i].AudioUrl, 12000);
+                        if (wav != null)
+                            TryDecodeWavPcm16(wav, out samples, out rate);
+                    }
+                    pcmList.Add(samples);
+                    rateList.Add(rate);
+                }
+
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    for (int i = 0; i < cmds.Count; i++)
+                    {
+                        if (pcmList[i] != null && pcmList[i].Length > 0)
+                        {
+                            AudioClip c = AudioClip.Create("DearCmdVoice_" + Time.frameCount + "_" + i, pcmList[i].Length, 1, rateList[i], false);
+                            c.SetData(pcmList[i], 0);
+                            cmds[i].DecodedClip = c;
+                        }
+                    }
+                    onCommands(cmds);
+                });
             });
         }
 
@@ -377,7 +426,10 @@ namespace DearLink.AI
                     SayText = ExtractJsonString(item, "say"),
                     Emotion = ExtractJsonString(item, "emotion"),
                     Blush = ExtractJsonFloat(item, "blush", 0f),
-                    Action = ExtractJsonString(item, "action")
+                    Action = ExtractJsonString(item, "action"),
+                    AudioUrl = ExtractJsonString(item, "audio_url"),
+                    SwitchFocusTo = ExtractJsonString(item, "switch_focus_to"),
+                    SwitchReason = ExtractJsonString(item, "switch_reason")
                 };
                 list.Add(cmd);
             }

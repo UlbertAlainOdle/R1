@@ -41,6 +41,17 @@ namespace DearLink.AI
         private static int openedAtFrame = -100;
         private static int suppressEscUntilFrame = -100;
         private static float suppressEscUntilUnscaled = -100f;
+        private static float lastDialogueActivityUnscaled = -999f;
+
+        internal static float LastDialogueActivityUnscaled
+        {
+            get { return lastDialogueActivityUnscaled; }
+        }
+
+        internal static bool IsWaitingOrSpeaking
+        {
+            get { return waitingResponse || pttRecording; }
+        }
 
         internal static bool IsInputFocused
         {
@@ -69,6 +80,11 @@ namespace DearLink.AI
         {
             suppressEscUntilFrame = Time.frameCount + 5;
             suppressEscUntilUnscaled = Time.unscaledTime + 0.24f;
+        }
+
+        internal static void TouchDialogueActivity()
+        {
+            lastDialogueActivityUnscaled = Time.unscaledTime;
         }
 
         internal static void Dispose()
@@ -108,14 +124,12 @@ namespace DearLink.AI
 
             if (isEnter)
             {
-                // Ignore the exact frame the bar was opened via Enter so opening never instantly submits.
                 if (Time.frameCount <= openedAtFrame + 1)
                 {
                     ev.Use();
                     return true;
                 }
 
-                // Do not prematurely send while Chinese/Japanese IME candidate composition is active.
                 string imeComp = UnityEngine.Input.compositionString;
                 if (!string.IsNullOrEmpty(imeComp))
                     return false;
@@ -140,7 +154,6 @@ namespace DearLink.AI
             }
             else
             {
-                // Keep focus inside the input box if user pressed Enter on empty text.
                 FocusInputField();
             }
         }
@@ -183,6 +196,13 @@ namespace DearLink.AI
                 return;
             }
 
+            // Auto-close input bar if communication ended while activeSceneMode was opened from comm
+            if (activeSceneMode == "island" && activeGirl != null && activeGirl.IsAdvEvent)
+            {
+                CloseInputBar();
+                return;
+            }
+
             if (UnityEngine.Input.GetKeyDown(KeyCode.Escape))
             {
                 MarkEscapeSuppressed();
@@ -196,6 +216,59 @@ namespace DearLink.AI
             {
                 TrySubmitFromCurrentInput();
             }
+        }
+
+        /// <summary>
+        /// Automatically invoked when the player touches/contacts a girl (`StartCommunication` /
+        /// `StartDateCommunication` or close encounter): opens the dialogue bar immediately and lets
+        /// the AI greet first based on current time/distance/recent player actions!
+        /// </summary>
+        internal static void OnContactStarted(AgentActor girl)
+        {
+            if (girl == null || PerceptionAndArbiter.IsHSceneActive())
+                return;
+
+            int key = PerceptionAndArbiter.FindActorKey(girl);
+            PerceptionAndArbiter.NotifyUserContactWithGirl(girl, key);
+
+            if (DearLinkPlugin.AutoOpenOnContactEntry == null || DearLinkPlugin.AutoOpenOnContactEntry.Value)
+            {
+                OpenInputBar(girl, key);
+            }
+
+            // Let AI proactively greet on contact if we haven't just spoken moments ago!
+            if (!waitingResponse && (Time.unscaledTime - lastDialogueActivityUnscaled) >= 24f)
+            {
+                TriggerProactiveMessage(girl, key, "contact_greeting", "玩家刚刚走近并与你接触开启面对面交流");
+            }
+        }
+
+        internal static void TriggerProactiveMessage(AgentActor girl, int girlKey, string triggerKind, string reasonHint)
+        {
+            if (girl == null || girl.ChaControl == null || waitingResponse || pttRecording || PerceptionAndArbiter.IsHSceneActive())
+                return;
+
+            TouchDialogueActivity();
+            waitingResponse = true;
+
+            ChaControl cha = girl.ChaControl;
+            string dispName = girl.CharaName ?? "她";
+            string promptTag = "[PROACTIVE:" + triggerKind + "] " + (reasonHint ?? string.Empty);
+            string reqJson = PerceptionAndArbiter.BuildChatRequestJsonForCha(cha, girlKey, dispName, promptTag, false, "island");
+
+            BridgeClient.SendChatAsync(reqJson, reply =>
+            {
+                waitingResponse = false;
+                AudioClip clip = BridgeClient.ConsumeAttachedClip();
+                if (reply == null || !reply.Ok || string.IsNullOrEmpty(reply.ReplyText))
+                    return;
+                TouchDialogueActivity();
+                string speaker = string.IsNullOrEmpty(reply.SpeakerName) ? dispName : reply.SpeakerName;
+                IslandEventJournal.RecordDialogueExchange(girl, speaker, string.Empty, reply.ReplyText, reply.Action);
+                PresentReply(girl, speaker, reply.ReplyText, reply.Emotion, reply.Blush, clip, reply.Choices);
+                if (!string.IsNullOrEmpty(reply.Action) && reply.Action != "none")
+                    PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText);
+            });
         }
 
         internal static void OpenForNearestOrCompanion()
@@ -243,8 +316,9 @@ namespace DearLink.AI
             openedAtFrame = Time.frameCount;
 
             targetLabel.text = (sceneMode == "hscene" ? "耳畔私语「" : "对「") + activeDisplayName + "」说：";
-            statusHintLabel.text = "Enter 或点[发送]发出 ｜ Esc 关闭 ｜ 按住 V 语音";
-            inputField.text = string.Empty;
+            statusHintLabel.text = "Enter 或点[发送]发出 ｜ Esc 关闭输入条 ｜ 按住 V 语音";
+            if (!barPanel.activeSelf)
+                inputField.text = string.Empty;
             barPanel.SetActive(true);
 
             FocusInputField();
@@ -263,7 +337,7 @@ namespace DearLink.AI
 
         internal static void BeginPushToTalk()
         {
-            if (pttRecording || waitingResponse || IsBarOpen)
+            if (pttRecording || waitingResponse || IsInputFocused)
                 return;
 
             if (PerceptionAndArbiter.IsHSceneActive())
@@ -296,8 +370,9 @@ namespace DearLink.AI
                 OrientGirlTowardPlayer(girl);
             }
 
+            TouchDialogueActivity();
             pttRecording = true;
-            DisplayAppropriateCaption(activeDisplayName, "（正在倾听你的声音……松开 V 键发送）", true, activeSceneMode == "hscene");
+            DisplayAppropriateCaption(activeDisplayName, "（正在倾听……松开 V 键发送）", true, activeSceneMode == "hscene");
 
             BridgeClient.StartPushToTalkAsync((ok, err) =>
             {
@@ -324,7 +399,8 @@ namespace DearLink.AI
                 return;
 
             waitingResponse = true;
-            DisplayAppropriateCaption(dispName, "（正在识别语音并思考……）", true, mode == "hscene");
+            TouchDialogueActivity();
+            DisplayAppropriateCaption(dispName, "（…思考中…）", true, mode == "hscene");
             string reqJson = PerceptionAndArbiter.BuildChatRequestJsonForCha(cha, girlKey, dispName, string.Empty, true, mode);
             BridgeClient.StopPushToTalkAndChatAsync(reqJson, reply =>
             {
@@ -345,14 +421,21 @@ namespace DearLink.AI
             int girlKey = activeGirlKey;
             string mode = activeSceneMode;
 
+            TouchDialogueActivity();
             waitingResponse = true;
             if (inputField != null)
                 inputField.text = string.Empty;
-            CloseInputBar();
+
+            // In H-scene or free walk, close input bar after send; inside active island comm, keep it ready!
+            bool stayOpenInComm = mode == "island" && PerceptionAndArbiter.IsMapReady() && Map.Instance.Player.CommCompanion == girl;
+            if (!stayOpenInComm)
+                CloseInputBar();
+            else
+                FocusInputField();
 
             if (mode != "hscene")
                 MapUIContainer.AddLog("你", userText, null);
-            DisplayAppropriateCaption(dispName, "（…思考中…）", true, mode == "hscene");
+            DisplayAppropriateCaption(dispName, "（…）", true, mode == "hscene");
 
             string reqJson = PerceptionAndArbiter.BuildChatRequestJsonForCha(cha, girlKey, dispName, userText, false, mode);
             BridgeClient.SendChatAsync(reqJson, reply =>
@@ -376,6 +459,7 @@ namespace DearLink.AI
             if (reply == null)
                 return;
 
+            TouchDialogueActivity();
             if (!string.IsNullOrEmpty(reply.RecognizedText) && mode != "hscene")
                 MapUIContainer.AddLog("你（语音）", reply.RecognizedText, null);
 
@@ -392,19 +476,28 @@ namespace DearLink.AI
 
             if (mode == "hscene")
             {
-                ShowHSubtitleBanner(speaker, reply.ReplyText);
-                if (cha != null)
-                {
-                    cha.ChangeHohoAkaRate(Mathf.Clamp01(Mathf.Max(0.45f, reply.Blush)));
-                    if (voiceClip != null)
-                        PlayVoiceWithLipSync(cha, voiceClip);
-                }
+                PresentHWhisperReply(cha, speaker, reply.ReplyText, reply.Blush, voiceClip);
                 return;
             }
 
             PresentReply(girl, speaker, reply.ReplyText, reply.Emotion, reply.Blush, voiceClip, reply.Choices);
             if (!string.IsNullOrEmpty(reply.Action) && reply.Action != "none" && girl != null)
+            {
+                CloseInputBar();
                 PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText);
+            }
+        }
+
+        internal static void PresentHWhisperReply(ChaControl cha, string speakerName, string replyText, float blush, AudioClip voiceClip)
+        {
+            TouchDialogueActivity();
+            ShowHSubtitleBanner(speakerName, replyText);
+            if (cha != null)
+            {
+                cha.ChangeHohoAkaRate(Mathf.Clamp01(Mathf.Max(0.45f, blush)));
+                if (voiceClip != null)
+                    VoiceCoordinator.PlayCustomClip(cha, voiceClip, true);
+            }
         }
 
         internal static void PresentReply(
@@ -416,6 +509,7 @@ namespace DearLink.AI
             AudioClip voiceClip,
             List<string> choices)
         {
+            TouchDialogueActivity();
             ShowNativeCaption(speakerName, replyText, false);
             MapUIContainer.AddLog(speakerName, replyText, null);
 
@@ -424,7 +518,12 @@ namespace DearLink.AI
                 ApplyExpressionAndBlush(girl.ChaControl, emotion, blush);
                 OrientGirlTowardPlayer(girl);
                 if (voiceClip != null)
-                    PlayVoiceWithLipSync(girl.ChaControl, voiceClip);
+                {
+                    bool closeMode = PerceptionAndArbiter.IsMapReady()
+                        && Map.Instance.Player != null
+                        && (Map.Instance.Player.CommCompanion == girl || Vector3.Distance(girl.Position, Map.Instance.Player.Position) <= 4f);
+                    VoiceCoordinator.PlayCustomClip(girl.ChaControl, voiceClip, closeMode);
+                }
             }
 
             if (choices != null && choices.Count > 0 && PerceptionAndArbiter.IsMapReady())
@@ -449,7 +548,7 @@ namespace DearLink.AI
             EnsureCanvas();
             hSubtitleText.text = "【" + speakerName + "】 " + message;
             hSubtitleBanner.SetActive(true);
-            float secs = Mathf.Clamp(4.5f + (message != null ? message.Length * 0.14f : 3f), 5f, 15f);
+            float secs = Mathf.Clamp(4.0f + (message != null ? message.Length * 0.14f : 3f), 4.5f, 13f);
             hideHBannerAtUnscaled = Time.unscaledTime + secs;
         }
 
@@ -474,7 +573,7 @@ namespace DearLink.AI
                         if (!inComm)
                         {
                             openedCaptionOutsideComm = true;
-                            float secs = keepOpenLonger ? 25f : Mathf.Clamp(4.5f + (message != null ? message.Length * 0.14f : 3f), 5.5f, 16f);
+                            float secs = keepOpenLonger ? 20f : Mathf.Clamp(4.0f + (message != null ? message.Length * 0.14f : 3f), 4.8f, 14f);
                             autoHideCaptionAtUnscaled = Time.unscaledTime + secs;
                         }
                     }
@@ -513,12 +612,7 @@ namespace DearLink.AI
                 if (MapUIContainer.ChoiceUI == null || choices == null || choices.Count == 0 || girl == null)
                     return;
 
-                int key = -1;
-                foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
-                {
-                    if (kv.Value == girl) { key = kv.Key; break; }
-                }
-
+                int key = PerceptionAndArbiter.FindActorKey(girl);
                 CommCommandList.CommandInfo[] infos = new CommCommandList.CommandInfo[choices.Count];
                 for (int i = 0; i < choices.Count; i++)
                 {
@@ -539,27 +633,6 @@ namespace DearLink.AI
             }
             catch
             {
-            }
-        }
-
-        private static void PlayVoiceWithLipSync(ChaControl cha, AudioClip clip)
-        {
-            try
-            {
-                AudioSource src = cha.asVoice;
-                if (src == null)
-                    return;
-                if (src.isPlaying)
-                    src.Stop();
-                src.spatialBlend = 0.65f;
-                src.minDistance = 1.5f;
-                src.maxDistance = 18f;
-                src.clip = clip;
-                src.Play();
-            }
-            catch (Exception ex)
-            {
-                DearLinkPlugin.Log.LogWarning("[DearLink] Voice playback warning: " + ex.Message);
             }
         }
 
@@ -683,8 +756,8 @@ namespace DearLink.AI
             hbRt.anchorMin = new Vector2(0.5f, 0f);
             hbRt.anchorMax = new Vector2(0.5f, 0f);
             hbRt.pivot = new Vector2(0.5f, 0f);
-            hbRt.anchoredPosition = new Vector2(0f, 62f);
-            hbRt.sizeDelta = new Vector2(960f, 52f);
+            hbRt.anchoredPosition = new Vector2(0f, 58f);
+            hbRt.sizeDelta = new Vector2(920f, 50f);
             Image hbImg = hSubtitleBanner.GetComponent<Image>();
             hbImg.color = new Color32(18, 16, 24, 195);
             hbImg.raycastTarget = false;
@@ -704,22 +777,23 @@ namespace DearLink.AI
             hSubtitleText.raycastTarget = false;
             hSubtitleBanner.SetActive(false);
 
+            // Positioned slightly left of center (`x = -110`) so right-side `CommCommandList` stays 100% clickable!
             barPanel = new GameObject("InputBarPanel", typeof(RectTransform), typeof(Image));
             barPanel.transform.SetParent(canvasObj.transform, false);
             RectTransform panelRt = barPanel.GetComponent<RectTransform>();
             panelRt.anchorMin = new Vector2(0.5f, 0f);
             panelRt.anchorMax = new Vector2(0.5f, 0f);
             panelRt.pivot = new Vector2(0.5f, 0f);
-            panelRt.anchoredPosition = new Vector2(0f, 235f);
-            panelRt.sizeDelta = new Vector2(860f, 78f);
+            panelRt.anchoredPosition = new Vector2(-110f, 232f);
+            panelRt.sizeDelta = new Vector2(780f, 76f);
             Image bg = barPanel.GetComponent<Image>();
-            bg.color = new Color32(22, 24, 30, 232);
+            bg.color = new Color32(22, 24, 30, 230);
 
             GameObject headerObj = new GameObject("TargetLabel", typeof(RectTransform), typeof(Text));
             headerObj.transform.SetParent(barPanel.transform, false);
             RectTransform hRt = headerObj.GetComponent<RectTransform>();
             hRt.anchorMin = new Vector2(0f, 1f);
-            hRt.anchorMax = new Vector2(0.50f, 1f);
+            hRt.anchorMax = new Vector2(0.48f, 1f);
             hRt.pivot = new Vector2(0f, 1f);
             hRt.anchoredPosition = new Vector2(16f, -6f);
             hRt.sizeDelta = new Vector2(0f, 22f);
@@ -732,7 +806,7 @@ namespace DearLink.AI
             GameObject hintObj = new GameObject("StatusHint", typeof(RectTransform), typeof(Text));
             hintObj.transform.SetParent(barPanel.transform, false);
             RectTransform sRt = hintObj.GetComponent<RectTransform>();
-            sRt.anchorMin = new Vector2(0.50f, 1f);
+            sRt.anchorMin = new Vector2(0.48f, 1f);
             sRt.anchorMax = new Vector2(1f, 1f);
             sRt.pivot = new Vector2(1f, 1f);
             sRt.anchoredPosition = new Vector2(-16f, -6f);
@@ -777,11 +851,11 @@ namespace DearLink.AI
             pRt.offsetMax = new Vector2(-12f, -4f);
             Text ph = phObj.GetComponent<Text>();
             ph.font = uiFont;
-            ph.fontSize = 16;
+            ph.fontSize = 15;
             ph.fontStyle = FontStyle.Italic;
             ph.color = new Color32(140, 145, 160, 180);
             ph.alignment = TextAnchor.MiddleLeft;
-            ph.text = "输入想对她说的话，按 Enter 或点击右侧[发送]…";
+            ph.text = "直接打字按 Enter 发送（右侧原版菜单仍可直接点击）…";
 
             inputField = inputBox.GetComponent<InputField>();
             inputField.textComponent = txt;
@@ -830,12 +904,7 @@ namespace DearLink.AI
                     return;
             }
 
-            int key = -1;
-            foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
-            {
-                if (kv.Value == companion) { key = kv.Key; break; }
-            }
-
+            int key = PerceptionAndArbiter.FindActorKey(companion);
             CommCommandList.CommandInfo dearItem = new CommCommandList.CommandInfo(
                 "自由交谈",
                 () => true,
@@ -845,6 +914,47 @@ namespace DearLink.AI
             expanded[0] = dearItem;
             Array.Copy(options, 0, expanded, 1, options.Length);
             options = expanded;
+        }
+    }
+
+    // Contact-triggered automatic dialogue opening on native communication entry!
+    [HarmonyPatch(typeof(AgentActor), "StartCommunication")]
+    internal static class AutoOpenOnStartCommPatch
+    {
+        private static void Postfix(AgentActor __instance)
+        {
+            if (DearLinkPlugin.EnabledEntry != null && DearLinkPlugin.EnabledEntry.Value)
+                NativeDialogueUI.OnContactStarted(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(AgentActor), "StartDateCommunication")]
+    internal static class AutoOpenOnStartDateCommPatch
+    {
+        private static void Postfix(AgentActor __instance)
+        {
+            if (DearLinkPlugin.EnabledEntry != null && DearLinkPlugin.EnabledEntry.Value)
+                NativeDialogueUI.OnContactStarted(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(AgentActor), "EndCommunication")]
+    internal static class AutoCloseOnEndCommPatch
+    {
+        private static void Postfix()
+        {
+            if (NativeDialogueUI.IsBarOpen)
+                NativeDialogueUI.CloseInputBar();
+        }
+    }
+
+    [HarmonyPatch(typeof(AgentActor), "CancelCommunication")]
+    internal static class AutoCloseOnCancelCommPatch
+    {
+        private static void Postfix()
+        {
+            if (NativeDialogueUI.IsBarOpen)
+                NativeDialogueUI.CloseInputBar();
         }
     }
 

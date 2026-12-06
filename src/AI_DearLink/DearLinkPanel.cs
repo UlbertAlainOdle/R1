@@ -10,9 +10,11 @@ using Path = System.IO.Path;
 namespace DearLink.AI
 {
     /// <summary>
-    /// In-Game DearLink Control & Soul Binding Panel (default hotkey: LeftCtrl + K).
-    /// Lets the player inspect Spark/Bridge readiness, bind any island girl as Saya in 1 click,
-    /// toggle autonomous behavior / TTS / cross-channel privacy mode, or release all AI leases.
+    /// In-Game DearLink Control Panel v3.0 (LeftCtrl + K):
+    /// - Shows Spark/Bridge/Voice status & current Active Focus Girl vs Saya Avatar
+    /// - Toggles: AI Autonomous Agency, Saya TTS Voice, Native CV Mute Balance,
+    ///   Soft Courtesy Non-Interference Mode, and **Model Auto-Switch Active Girl**!
+    /// - Roster: 1-click `[设为Saya]` (binds Saya soul + KB + voice) AND `[主控此人]` (switches spotlight focus).
     /// </summary>
     internal static class DearLinkPanel
     {
@@ -21,6 +23,8 @@ namespace DearLink.AI
         private static Text statusText;
         private static Button autoToggleBtn;
         private static Button ttsToggleBtn;
+        private static Button modelSwitchBtn;
+        private static Button courtesyBtn;
         private static Button privacyBtn;
         private static Transform rosterContainer;
         private static Font panelFont;
@@ -83,7 +87,7 @@ namespace DearLink.AI
 
             if (Time.unscaledTime >= nextRefreshUnscaled)
             {
-                nextRefreshUnscaled = Time.unscaledTime + 3.5f;
+                nextRefreshUnscaled = Time.unscaledTime + 3.0f;
                 RefreshNow();
             }
 
@@ -120,13 +124,13 @@ namespace DearLink.AI
                 return;
             }
             string sparkPart = latestStatus.SparkOnline
-                ? "<color=#88ee99>DGX Spark 已连接</color>"
-                : "<color=#ffd27f>本机离线回退模式</color>";
-            string subPart = latestStatus.SubModelOnline ? "子模型:在线" : "子模型:主模代管";
-            string voicePart = (latestStatus.AsrOnline ? "ASR:就绪 " : "") + (latestStatus.TtsOnline ? "TTS:就绪" : "");
+                ? "<color=#88ee99>DGX Spark 在线</color>"
+                : "<color=#ffd27f>离线回退模式</color>";
+            string focusName = PerceptionAndArbiter.GetActiveControlledGirlName();
+            string voicePart = (latestStatus.AsrOnline ? "ASR:就绪 " : "") + (latestStatus.TtsOnline ? "TTS:就绪(防重叠)" : "TTS:未启");
             statusText.text = string.Format(
-                "桥接：在线 ｜ {0} ｜ 主角：{1}\n{2}  {3}  待传记忆：{4}",
-                sparkPart, latestStatus.MainSayaName, subPart, voicePart, latestStatus.OutboxPending);
+                "桥接：{0} ｜ Saya本尊：{1} ｜ 当前主控：<color=#9ad8ff>{2}</color>\n{3} ｜ 待传记忆：{4}",
+                sparkPart, latestStatus.MainSayaName, focusName, voicePart, latestStatus.OutboxPending);
         }
 
         private static void UpdateButtonsUI()
@@ -139,6 +143,17 @@ namespace DearLink.AI
             if (ttsToggleBtn != null)
             {
                 ttsToggleBtn.GetComponentInChildren<Text>().text = latestStatus.TtsEnabled ? "Saya语音(TTS)：● 开启" : "Saya语音(TTS)：○ 关闭";
+            }
+            if (modelSwitchBtn != null)
+            {
+                bool sw = DearLinkPlugin.AllowModelSwitchFocusEntry != null && DearLinkPlugin.AllowModelSwitchFocusEntry.Value;
+                modelSwitchBtn.GetComponentInChildren<Text>().text = sw ? "模型自切主控角色：● 允许" : "模型自切主控角色：○ 锁定用户指定";
+                modelSwitchBtn.image.color = sw ? new Color32(62, 108, 86, 255) : new Color32(58, 64, 78, 255);
+            }
+            if (courtesyBtn != null)
+            {
+                bool ct = DearLinkPlugin.SoftCourtesyOtherGirlsEntry == null || DearLinkPlugin.SoftCourtesyOtherGirlsEntry.Value;
+                courtesyBtn.GetComponentInChildren<Text>().text = ct ? "其余角色礼让防打扰：● 开启" : "其余角色礼让防打扰：○ 关闭";
             }
             if (privacyBtn != null)
             {
@@ -184,10 +199,11 @@ namespace DearLink.AI
 
             if (!PerceptionAndArbiter.IsMapReady())
             {
-                CreateLabel(rosterContainer, "（进入海岛地图后此处将列出全部在场少女）", 0f, -6f, 410f, 26f, 13, TextAnchor.MiddleCenter, new Color32(170, 175, 190, 220));
+                CreateLabel(rosterContainer, "（进入海岛地图后此处将列出全部在场少女）", 0f, -6f, 440f, 26f, 13, TextAnchor.MiddleCenter, new Color32(170, 175, 190, 220));
                 return;
             }
 
+            int focusKey = PerceptionAndArbiter.GetActiveControlledActorKey();
             int rowIdx = 0;
             foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
             {
@@ -201,28 +217,43 @@ namespace DearLink.AI
                 string cardFile = chaFile != null ? Path.GetFileName(chaFile.charaFileName ?? string.Empty) : string.Empty;
 
                 bool isSaya = string.Equals(fullName, latestStatus.MainSayaName, StringComparison.OrdinalIgnoreCase);
+                bool isFocus = key == focusKey;
                 string lease = PerceptionAndArbiter.GetActiveLeaseSummary(key);
                 string act = string.IsNullOrEmpty(lease) ? PerceptionAndArbiter.DescribeActivity(girl) : ("AI:" + lease);
 
                 float y = -rowIdx * 30f;
-                string prefix = isSaya ? "★ [Saya] " : ("#" + key + " ");
-                Color textCol = isSaya ? new Color32(255, 220, 140, 255) : new Color32(230, 234, 240, 255);
-                CreateLabel(rosterContainer, prefix + fullName + " — " + act, 6f, y, 295f, 26f, 13, TextAnchor.MiddleLeft, textCol);
+                string badge = isSaya && isFocus ? "★[Saya/主控] "
+                    : isSaya ? "★[Saya] "
+                    : isFocus ? "◆[当前主控] "
+                    : "[礼让] ";
+                Color textCol = isFocus
+                    ? new Color32(155, 225, 255, 255)
+                    : (isSaya ? new Color32(255, 220, 140, 255) : new Color32(220, 224, 232, 240));
+                CreateLabel(rosterContainer, badge + fullName + " — " + act, 4f, y, 276f, 26f, 12, TextAnchor.MiddleLeft, textCol);
 
-                string btnText = isSaya ? "当前主角" : "设为 Saya";
-                Button bindBtn = CreateButton(rosterContainer, btnText, 308f, y - 2f, 102f, 24f, () =>
+                Button focusBtn = CreateButton(rosterContainer, isFocus ? "主控中" : "设为主控", 284f, y - 2f, 76f, 24f, () =>
+                {
+                    PerceptionAndArbiter.SetActiveControlledActor(key, "面板手动指定");
+                    UpdateStatusHeader();
+                    RebuildRosterRows();
+                });
+                if (isFocus)
+                    focusBtn.image.color = new Color32(52, 102, 138, 255);
+
+                Button bindBtn = CreateButton(rosterContainer, isSaya ? "Saya本尊" : "设为Saya", 366f, y - 2f, 82f, 24f, () =>
                 {
                     BridgeClient.BindMainSayaAsync(fullName, dataId, cardFile, (ok, boundName) =>
                     {
                         if (ok)
                         {
                             latestStatus.MainSayaName = boundName;
-                            MapUIContainer.AddNotify("[DearLink] 已将「" + boundName + "」绑定为 Saya 主角（双游戏生效）。");
+                            PerceptionAndArbiter.SetActiveControlledActor(key, "绑定为 Saya 本尊");
+                            MapUIContainer.AddNotify("[DearLink] 已将「" + boundName + "」设为 Saya 本尊并切为主控角色。");
                             RefreshNow();
                         }
                         else
                         {
-                            MapUIContainer.AddNotify("[DearLink] 绑定未成功，请先运行 启动桥接_start_bridge.bat。");
+                            MapUIContainer.AddNotify("[DearLink] 绑定未成功，请确认本机桥接已启动。");
                         }
                     });
                 });
@@ -258,17 +289,21 @@ namespace DearLink.AI
             rt.anchorMin = new Vector2(1f, 1f);
             rt.anchorMax = new Vector2(1f, 1f);
             rt.pivot = new Vector2(1f, 1f);
-            rt.anchoredPosition = new Vector2(-24f, -86f);
-            rt.sizeDelta = new Vector2(444f, 435f);
-            panelObj.GetComponent<Image>().color = new Color32(24, 27, 34, 238);
+            rt.anchoredPosition = new Vector2(-24f, -76f);
+            rt.sizeDelta = new Vector2(480f, 476f);
+            panelObj.GetComponent<Image>().color = new Color32(24, 27, 34, 240);
 
-            CreateLabel(panelObj.transform, "DearLink 联动控制面板  (LeftCtrl + K)", 16f, -8f, 360f, 24f, 15, TextAnchor.MiddleLeft, new Color32(245, 222, 170, 255));
-            CreateButton(panelObj.transform, "×", 404f, -8f, 28f, 22f, Hide);
+            CreateLabel(panelObj.transform, "DearLink v3.0 联动与主控角色面板  (LeftCtrl + K)", 16f, -8f, 400f, 24f, 15, TextAnchor.MiddleLeft, new Color32(245, 222, 170, 255));
+            CreateButton(panelObj.transform, "×", 438f, -8f, 28f, 22f, () =>
+            {
+                NativeDialogueUI.MarkEscapeSuppressed();
+                Hide();
+            });
 
-            statusText = CreateLabel(panelObj.transform, "正在查询本机 Bridge 与 Spark 状态…", 16f, -36f, 412f, 42f, 13, TextAnchor.UpperLeft, Color.white);
+            statusText = CreateLabel(panelObj.transform, "正在查询本机 Bridge 与 Spark 状态…", 16f, -36f, 448f, 42f, 13, TextAnchor.UpperLeft, Color.white);
             statusText.supportRichText = true;
 
-            autoToggleBtn = CreateButton(panelObj.transform, "AI自主行动：● 开启", 16f, -84f, 198f, 26f, () =>
+            autoToggleBtn = CreateButton(panelObj.transform, "AI自主行动：● 开启", 16f, -84f, 218f, 26f, () =>
             {
                 if (DearLinkPlugin.AutonomousBehaviorEntry != null)
                 {
@@ -279,16 +314,35 @@ namespace DearLink.AI
                 }
             });
 
-            ttsToggleBtn = CreateButton(panelObj.transform, "Saya语音(TTS)：● 开启", 228f, -84f, 200f, 26f, ToggleTts);
-            privacyBtn = CreateButton(panelObj.transform, "跨端记忆：含蓄浪漫摘要", 16f, -116f, 264f, 26f, CyclePrivacyMode);
-            CreateButton(panelObj.transform, "释放全部AI租约", 288f, -116f, 140f, 26f, () =>
+            ttsToggleBtn = CreateButton(panelObj.transform, "Saya语音(TTS)：● 开启", 246f, -84f, 218f, 26f, ToggleTts);
+
+            modelSwitchBtn = CreateButton(panelObj.transform, "模型自切主控角色：○ 锁定用户指定", 16f, -116f, 236f, 26f, () =>
+            {
+                if (DearLinkPlugin.AllowModelSwitchFocusEntry != null)
+                {
+                    DearLinkPlugin.AllowModelSwitchFocusEntry.Value = !DearLinkPlugin.AllowModelSwitchFocusEntry.Value;
+                    UpdateButtonsUI();
+                }
+            });
+
+            courtesyBtn = CreateButton(panelObj.transform, "其余角色礼让防打扰：● 开启", 260f, -116f, 204f, 26f, () =>
+            {
+                if (DearLinkPlugin.SoftCourtesyOtherGirlsEntry != null)
+                {
+                    DearLinkPlugin.SoftCourtesyOtherGirlsEntry.Value = !DearLinkPlugin.SoftCourtesyOtherGirlsEntry.Value;
+                    UpdateButtonsUI();
+                }
+            });
+
+            privacyBtn = CreateButton(panelObj.transform, "跨端记忆：含蓄浪漫摘要", 16f, -148f, 276f, 26f, CyclePrivacyMode);
+            CreateButton(panelObj.transform, "急停释放AI租约", 302f, -148f, 162f, 26f, () =>
             {
                 PerceptionAndArbiter.ReleaseAllLeases(true);
                 MapUIContainer.AddNotify("[DearLink] 已释放所有 AI 租约，恢复纯原版行为树。");
                 RebuildRosterRows();
             });
 
-            CreateLabel(panelObj.transform, "岛上少女列表（点击「设为 Saya」可随时指定主角色）：", 16f, -150f, 412f, 22f, 13, TextAnchor.MiddleLeft, new Color32(180, 190, 210, 240));
+            CreateLabel(panelObj.transform, "在场少女（单主控模式：其余少女自动处于轻微控制/礼让防打扰模式）：", 16f, -182f, 448f, 22f, 12, TextAnchor.MiddleLeft, new Color32(180, 190, 210, 240));
 
             GameObject rosterObj = new GameObject("Roster", typeof(RectTransform));
             rosterObj.transform.SetParent(panelObj.transform, false);
@@ -296,8 +350,8 @@ namespace DearLink.AI
             rRt.anchorMin = new Vector2(0f, 1f);
             rRt.anchorMax = new Vector2(0f, 1f);
             rRt.pivot = new Vector2(0f, 1f);
-            rRt.anchoredPosition = new Vector2(14f, -176f);
-            rRt.sizeDelta = new Vector2(416f, 244f);
+            rRt.anchoredPosition = new Vector2(14f, -208f);
+            rRt.sizeDelta = new Vector2(452f, 250f);
             rosterContainer = rosterObj.transform;
 
             panelObj.SetActive(false);
@@ -344,11 +398,11 @@ namespace DearLink.AI
             RectTransform trt = txtGo.GetComponent<RectTransform>();
             trt.anchorMin = Vector2.zero;
             trt.anchorMax = Vector2.one;
-            trt.offsetMin = new Vector2(4f, 2f);
-            trt.offsetMax = new Vector2(-4f, -2f);
+            trt.offsetMin = Vector2.zero;
+            trt.offsetMax = Vector2.zero;
             Text t = txtGo.GetComponent<Text>();
             t.font = panelFont;
-            t.fontSize = 13;
+            t.fontSize = 12;
             t.alignment = TextAnchor.MiddleCenter;
             t.color = Color.white;
             t.text = label;

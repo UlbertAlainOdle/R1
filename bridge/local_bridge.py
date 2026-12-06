@@ -462,11 +462,21 @@ class BridgeState:
 
         if self.check_spark_health():
             try:
-                status, _, resp_bytes = self.spark_request("POST", "perception", body=snapshot, timeout=6.0)
+                status, _, resp_bytes = self.spark_request("POST", "perception", body=snapshot, timeout=8.0)
                 if status == 200 and resp_bytes:
                     remote = json.loads(resp_bytes.decode("utf-8"))
+                    main_name = self.get_main_saya_name()
+                    listen_port = int(self.config.get("listen_port", 18765))
                     for cmd in remote.get("commands") or []:
                         if self._is_valid_command(cmd):
+                            say_txt = str(cmd.get("say") or "").strip()
+                            is_saya_cmd = cmd.get("persona_id") == "saya" or (
+                                str(cmd.get("speaker_name") or "").casefold() == main_name.casefold()
+                            )
+                            if say_txt and is_saya_cmd and self.config.get("enable_tts_for_main_saya", True):
+                                aid = self._try_synthesize_tts(say_txt, str(cmd.get("emotion") or "neutral"))
+                                if aid:
+                                    cmd["audio_url"] = f"http://127.0.0.1:{listen_port}/audio/{aid}.wav"
                             queued.append(cmd)
                 return {"ok": True, "commands": queued}
             except Exception:
@@ -523,6 +533,7 @@ class BridgeState:
             "soul": soul,
             "message": user_text,
             "scene_mode": scene_mode,
+            "h_context": str(req.get("h_context") or ""),
             "perception": req.get("perception") or self.latest_perception,
             "recent_cross_game_memories": memories,
         }
@@ -607,16 +618,35 @@ class BridgeState:
     ) -> dict:
         name = soul.get("display_name") or "她"
         if scene_mode == "hscene":
+            if user_text.startswith("[PROACTIVE_H:h_start]"):
+                line = "唔……靠得这么近，心跳得好快……轻一点好不好？"
+            elif user_text.startswith("[PROACTIVE_H:h_near_climax]"):
+                line = "等、等一下……这种感觉……要受不了了……！"
+            elif user_text.startswith("[PROACTIVE_H:h_after_orgasm]"):
+                line = "哈啊……脑袋一片空白了……再抱紧我一会儿……"
+            elif user_text.startswith("[PROACTIVE_H:"):
+                line = "嗯……换这个姿势的话……能更清楚地感受到你呢……"
+            else:
+                line = f"唔……这时候在耳边说「{user_text[:18]}」什么的，太犯规了啦……"
             return {
-                "reply_text": f"唔……在这种时候耳边说「{user_text[:24]}」什么的，太犯规了啦……（离线回退模式）",
+                "reply_text": line,
                 "emotion": "shy",
-                "blush": 0.75,
+                "blush": 0.78,
                 "action": "none",
             }
 
         weather = str((perception or {}).get("weather_desc") or "海风微拂")
         feeling = str((perception or {}).get("self_feeling") or "状态不错")
         session_events = (perception or {}).get("session_events") or []
+
+        if user_text.startswith("[PROACTIVE:"):
+            if "real_late_night" in user_text:
+                return {"reply_text": "已经很晚啦，别熬太久哦，我随时陪着你。", "emotion": "tender", "blush": 0.15, "action": "none"}
+            if "weather_change" in user_text:
+                return {"reply_text": "呀，突然下雨了！我们快找个屋檐避一避吧~", "emotion": "surprised", "blush": 0.1, "action": "search_break"}
+            if "observed_player_action" in user_text:
+                return {"reply_text": "刚看你在旁边忙活半天啦，收获怎么样呀？", "emotion": "happy", "blush": 0.15, "action": "none"}
+            return {"reply_text": f"正好看到你过来啦，今天{weather[:8]}挺舒服的呢~", "emotion": "happy", "blush": 0.15, "action": "none"}
 
         if any(k in user_text for k in ("牵手", "约会散步")):
             return {

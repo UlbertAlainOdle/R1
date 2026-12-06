@@ -749,8 +749,9 @@ class IslandDirectorRuntime:
             )
 
     async def handle_autonomous_candidate(self, cand: dict, world_perception: dict) -> None:
-        """Evaluate one free-roam girl's own internal state, memories, nearby facilities, and
-        witnessed island timeline so she autonomously chooses a reasonable action & thought."""
+        """Evaluate the single currently controlled character's internal state, distance to Doctor,
+        memories, nearby facilities, and optionally decide whether to hand off active control when
+        `allow_model_switch_focus` is enabled."""
         now = time.time()
         if (now - self.last_autonomous_ts) < 12.0:
             return
@@ -760,6 +761,8 @@ class IslandDirectorRuntime:
         name = str(cand.get("fullname") or "").strip()
         if actor_key < 0 or not name:
             return
+        can_act_now = bool(cand.get("can_act_now", True))
+        allow_switch = bool((world_perception or {}).get("allow_model_switch_focus", False))
         data_id = str(cand.get("data_id") or "")
         personality = int(cand.get("personality") or 0)
         soul = cand.get("soul") or {}
@@ -773,40 +776,57 @@ class IslandDirectorRuntime:
 
             card = self.store.load_persona(persona_id, display_name=name, personality=personality)
             weather = str((world_perception or {}).get("weather_desc") or "海岛日常")
+            real_time = str((world_perception or {}).get("real_local_time") or "")
             self_feeling = str(cand.get("self_feeling") or "状态自然")
             self_state = cand.get("self_state") or {}
+            player_state = cand.get("player_state") or (world_perception or {}).get("player_state") or {}
             facilities = cand.get("nearby_facilities") or []
             events = cand.get("session_events") or []
-            dist_player = int(self_state.get("distance_to_player_m", 99))
+            nearby_girls = (world_perception or {}).get("nearby_girls") or []
+            dist_player = float(player_state.get("distance_m") or self_state.get("distance_to_player_m") or 99)
 
             saya_mood = ""
             if is_main:
                 saya_mood = await asyncio.to_thread(self.mem_adapter.get_mood_context)
 
+            switch_guide = ""
+            if allow_switch and nearby_girls:
+                candidates_near_player = [
+                    f"{g.get('name')}(距博士{g.get('distance_to_player_m', g.get('distance_m', 99))}m, {g.get('activity')})"
+                    for g in nearby_girls
+                ]
+                switch_guide = (
+                    f"- 附近其他少女：{', '.join(candidates_near_player)}\n"
+                    "- 【主控切换权限已开启】如果你当前正在睡觉/洗澡/忙碌或距离博士很远(>28m)，而另一位少女正巧在博士身旁(<=12m)且空闲，"
+                    "你可以在 `switch_focus_to` 填入她的名字，把主控焦点交给她（否则填空字符串 \"\"）。\n"
+                )
+
             prompt = (
-                f"你是生活在海岛上的{'「' + name + '」（Saya 本尊，博士的伴侣）' if is_main else '少女「' + name + '」（性格：' + str(card.get('personality_label', '温柔')) + '）'}。\n"
-                "现在你处于自由活动状态，请完全根据你自身的生理条件、心情、近期记忆、天气以及周围实际存在的设施，自主判断接下来想做什么。\n"
-                f"- 当前环境：{weather}\n"
-                f"- 自身体感：{self_feeling}\n"
-                f"- 详细自身条件 JSON：{json.dumps(self_state, ensure_ascii=False)}\n"
-                f"- 附近50米可用设施：{', '.join(str(x) for x in facilities) or '野外空地（无室内厨卫床铺）'}\n"
-                f"- 你亲历的岛上近期事件：{'；'.join(str(x) for x in events[-5:]) or '刚来到岛上不久'}\n"
-                f"- 你当前的心事：{'；'.join((card.get('private_thoughts') or [])[-3:])}\n"
+                f"你是当前海岛上的唯一主控角色{'「' + name + '」（Saya 本尊，博士的伴侣）' if is_main else '少女「' + name + '」（性格：' + str(card.get('personality_label', '温柔')) + '）'}。\n"
+                f"- 岛内环境：{weather}（现实时间：{real_time}）\n"
+                f"- 博士（玩家）位置与动态：{json.dumps(player_state, ensure_ascii=False)}\n"
+                f"- 你自身体感：{self_feeling}（当前是否可自由行动：{can_act_now}）\n"
+                f"- 详细自身条件：{json.dumps(self_state, ensure_ascii=False)}\n"
+                f"- 附近50米可用设施：{', '.join(str(x) for x in facilities) or '户外区域（无厨卫床铺）'}\n"
+                f"- 你亲历/目睹的岛上近期事件：{'；'.join(str(x) for x in events[-6:]) or '刚开始日常活动'}\n"
+                f"- 你当前心事：{'；'.join((card.get('private_thoughts') or [])[-3:])}\n"
                 + (f"- {saya_mood}\n" if saya_mood else "")
+                + switch_guide
                 + "\n决策准则：\n"
-                "1. 若当前状态舒适、无需刻意改变节奏，action 填 \"none\"，保持自然活动即可。\n"
-                "2. 若肚子饿(hunger<45)：附近有厨房料理台可选 \"search_cook\"，否则选 \"search_eat\"（若离玩家近且亲密也可选 \"invite_eat\"）。\n"
-                "3. 若疲倦(stamina<35 或 tiredness>65)：夜晚或很困且有床铺选 \"search_sleep\"，白天小憩或下雨避雨选 \"search_break\"。\n"
-                "4. 若出汗脏了(dirty>60)且附近有浴池淋浴间：选 \"search_bath\"；轻微想清爽且有洗漱台选 \"wash_face\"。\n"
-                "5. 若口渴选 \"search_drink\"；心情好想逗小动物且附近有小动物点选 \"pet_animal\"；想采集素材选 \"gather_items\"。\n"
-                "6. 若玩家在附近(distance_to_player_m<=18)且你想念或有话想主动对他说：可选 \"approach_talk\" 并附上简短搭话台词 say。\n"
-                "7. 绝不要选择附近不存在对应设施的动作！若玩家距离 >18 米，say 必须留空 \"\"。\n\n"
-                "请严格只输出 JSON：\n"
+                "1. 若当前状态舒适无需改变，action 填 \"none\"。\n"
+                "2. 若肚子饿(hunger<45)：有厨房选 \"search_cook\"，否则选 \"search_eat\"（博士在身旁也可选 \"invite_eat\"）。\n"
+                "3. 若疲倦(stamina<35 或 tiredness>65)：夜晚且有床铺选 \"search_sleep\"，白天小憩或避雨选 \"search_break\"。\n"
+                "4. 若出汗(dirty>60)且有浴池选 \"search_bath\"；口渴选 \"search_drink\"；想逗小动物且有动物点选 \"pet_animal\"。\n"
+                "5. 若博士就在不远处(<=18m)且你想主动过去搭话或关心他刚才做的事，可选 \"approach_talk\" 并附上日常短句 `say`（8~26字，口语自然）。\n"
+                "6. 严禁选择附近不存在对应设施的动作；若博士距离 >18 米，`say` 必须填 \"\"。\n\n"
+                "只输出 JSON：\n"
                 '{"action":"none|approach_talk|search_cook|search_eat|search_drink|search_bath|search_sleep|search_break|wash_face|pet_animal|check_storage|gather_items|invite_eat|invite_break",'
-                '"thought":"28字以内的第一人称此刻真实心声","say":"若玩家在18米内且你想开口说一句话则填(<=35字)，否则留空","emotion":"neutral|happy|shy|tender"}'
+                '"thought":"24字以内此刻心声","say":"若博士<=18m且你想主动说一句日常短话(<=26字)则填，否则填\\"\\"","emotion":"neutral|happy|shy|tender",'
+                '"switch_focus_to":"","switch_reason":""}'
             )
 
-            obj = await self.call_llm_json([{"role": "user", "content": prompt}], prefer_submodel=not is_main, max_tokens=220)
+            # Single active focus girl always gets primary model (:18082) intelligence!
+            obj = await self.call_llm_json([{"role": "user", "content": prompt}], prefer_submodel=False, max_tokens=200)
             if not isinstance(obj, dict):
                 return
 
@@ -814,19 +834,24 @@ class IslandDirectorRuntime:
             if thought:
                 self.store.push_thought(persona_id, thought, display_name=name)
 
-            action = _normalize_action(obj.get("action"), "island")
+            action = _normalize_action(obj.get("action"), "island") if can_act_now else "none"
             if action in ("follow_player", "date_pair_walk", "stop_follow", "release_to_native"):
-                # Free-roam autonomous ticks shouldn't forcibly latch onto player without talking first
                 action = "approach_talk" if action in ("follow_player", "date_pair_walk") and dist_player <= 18 else "none"
             if not _check_facility_compatible(action, facilities):
                 action = "none"
 
-            say = str(obj.get("say") or "").strip()[:75] if dist_player <= 18 else ""
+            say = str(obj.get("say") or "").strip()[:60] if dist_player <= 18 else ""
             emotion = str(obj.get("emotion") or "neutral").lower()
             if emotion not in ALLOWED_EMOTIONS:
                 emotion = "neutral"
 
-            if action != "none" or say:
+            switch_to = str(obj.get("switch_focus_to") or "").strip() if allow_switch else ""
+            valid_names = {str(g.get("name") or "") for g in nearby_girls if str(g.get("name") or "")}
+            if switch_to not in valid_names:
+                switch_to = ""
+            switch_reason = str(obj.get("switch_reason") or "").strip()[:36] if switch_to else ""
+
+            if action != "none" or say or switch_to:
                 self.queue_command(
                     {
                         "actor_key": actor_key,
@@ -836,6 +861,8 @@ class IslandDirectorRuntime:
                         "emotion": emotion,
                         "blush": 0.15 if emotion in ("shy", "tender") else 0.05,
                         "action": action,
+                        "switch_focus_to": switch_to,
+                        "switch_reason": switch_reason,
                     }
                 )
 
@@ -1020,7 +1047,7 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
         kb = mem_adapter._kb()
         return {
             "ok": True,
-            "bridge_version": "2.0.0",
+            "bridge_version": "3.0.0",
             "chat_port": chat_port,
             "chat_online": flags["chat"],
             "submodel_port": submodel_port,
@@ -1087,14 +1114,19 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
         is_main = bool(soul.get("is_main_saya") or store.is_main_saya_girl(display_name, data_id) or soul.get("persona_id") == "saya")
         persona_id = "saya" if is_main else str(soul.get("persona_id") or f"npc_{display_name}")
         personality = int(soul.get("personality") or 0)
-        user_msg = str(body.get("message") or "").strip()[:450]
+        raw_msg = str(body.get("message") or "").strip()[:450]
         scene_mode = str(body.get("scene_mode") or "island")
+        h_context = str(body.get("h_context") or "").strip()
         perception = body.get("perception") or latest_perception
+
+        is_proactive = raw_msg.startswith("[PROACTIVE:") or raw_msg.startswith("[PROACTIVE_H:")
+        is_deep_query = (not is_proactive) and (
+            len(raw_msg) > 26 or bool(re.search(r"为什么|怎么|记得|讲讲|详细|说说|以前|上次|约定", raw_msg))
+        )
 
         card = store.load_persona(persona_id, display_name=display_name, personality=personality)
         extra_memories = [str(m) for m in (body.get("recent_cross_game_memories") or []) if str(m).strip()]
 
-        # Deep Dear native memory & mood recall for main Saya
         saya_persona = ""
         dear_recalled_memories = ""
         dear_mood_line = ""
@@ -1103,9 +1135,10 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
 
         if is_main:
             saya_persona = await asyncio.to_thread(mem_adapter.load_persona_text)
-            if privacy_mode != "game_only":
-                explicit_save_receipt = await asyncio.to_thread(mem_adapter.capture_explicit_user_memory, user_msg)
-            dear_recalled_memories = await asyncio.to_thread(mem_adapter.recall_memories_for_saya, user_msg, 8)
+            if privacy_mode != "game_only" and not is_proactive:
+                explicit_save_receipt = await asyncio.to_thread(mem_adapter.capture_explicit_user_memory, raw_msg)
+            recall_q = raw_msg if not is_proactive else "博士 海岛 日常 偏好 近期约定"
+            dear_recalled_memories = await asyncio.to_thread(mem_adapter.recall_memories_for_saya, recall_q, 6)
             dear_mood_line = await asyncio.to_thread(mem_adapter.get_mood_context)
 
         sys_prompt = _build_prompt(
@@ -1119,58 +1152,79 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
             dear_mood_line=dear_mood_line,
             explicit_save_receipt=explicit_save_receipt,
             scene_mode=scene_mode,
+            h_context=h_context,
+            is_proactive=is_proactive,
+            is_deep_query=is_deep_query,
         )
         messages = [{"role": "system", "content": sys_prompt}]
-        for turn in (card.get("history") or [])[-10:]:
+        for turn in (card.get("history") or [])[-8:]:
             messages.append(turn)
-        messages.append({"role": "user", "content": user_msg})
 
+        if is_proactive:
+            messages.append({
+                "role": "user",
+                "content": f"（系统情境触发，不需要等玩家先说话，请你根据以下当下情境主动对玩家开口说一句简短自然的话）：{raw_msg}",
+            })
+        else:
+            messages.append({"role": "user", "content": raw_msg})
+
+        # Keep max_tokens tight on everyday real-time turns for fast LLM + TTS streaming!
+        out_tokens = 260 if is_deep_query else 175
         director.begin_foreground()
         try:
-            raw_reply = await director.call_llm_text(messages, prefer_submodel=not is_main, max_tokens=340)
+            # Active foreground dialogue uses primary :18082 model for top responsiveness & coherence
+            raw_reply = await director.call_llm_text(messages, prefer_submodel=False, max_tokens=out_tokens)
         finally:
             director.end_foreground()
 
-        parsed = _parse_reply(raw_reply, user_msg=user_msg, perception=perception, scene_mode=scene_mode)
+        parsed = _parse_reply(
+            raw_reply,
+            user_msg="" if is_proactive else raw_msg,
+            perception=perception,
+            scene_mode=scene_mode,
+        )
 
-        # Update persona history & inner thought
+        # Update persona history & inner thought (never store raw [PROACTIVE:*] system tags as user lines!)
         hist = list(card.get("history") or [])
-        hist.append({"role": "user", "content": user_msg})
-        hist.append({"role": "assistant", "content": parsed["reply_text"]})
-        card["history"] = hist[-20:]
+        if not is_proactive:
+            hist.append({"role": "user", "content": raw_msg})
+            hist.append({"role": "assistant", "content": parsed["reply_text"]})
+        else:
+            hist.append({"role": "assistant", "content": parsed["reply_text"]})
+        card["history"] = hist[-18:]
         if parsed.get("inner_thought"):
             thoughts = [t for t in (card.get("private_thoughts") or []) if t != parsed["inner_thought"]]
             thoughts.append(parsed["inner_thought"])
             card["private_thoughts"] = thoughts[-6:]
         store.save_persona(card)
 
-        # Persist into Dear's real memory & mood continuity when talking to main Saya
         if is_main:
             await asyncio.to_thread(mem_adapter.update_mood_after_reply, parsed["emotion"])
-            should_archive = await asyncio.to_thread(
-                mem_adapter.record_game_session_turn,
-                user_msg,
-                parsed["reply_text"],
-                parsed["action"],
-                parsed["emotion"],
-            )
-            mem_note = str(parsed.get("memory_note") or "").strip()
-            if mem_note and privacy_mode != "game_only" and not explicit_save_receipt:
-                stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-                await asyncio.to_thread(
-                    mem_adapter.write_kb_memory,
-                    f"{stamp} 海岛互动记忆：{mem_note}",
-                    title=f"海岛记忆：{mem_note[:24]}",
-                    source="auto_autonomous",
-                    category="event",
-                    tags=["aishoujo", "game_illusion"],
-                    confidence=0.85,
-                    importance_score=0.58,
-                    is_important=False,
-                    source_detail={"type": "illusion_chat_note", "session_id": mem_adapter.session_id_today()},
+            if not is_proactive:
+                should_archive = await asyncio.to_thread(
+                    mem_adapter.record_game_session_turn,
+                    raw_msg,
+                    parsed["reply_text"],
+                    parsed["action"],
+                    parsed["emotion"],
                 )
-            if should_archive and privacy_mode != "game_only":
-                asyncio.create_task(director.archive_saya_island_session(card))
+                mem_note = str(parsed.get("memory_note") or "").strip()
+                if mem_note and privacy_mode != "game_only" and not explicit_save_receipt:
+                    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    await asyncio.to_thread(
+                        mem_adapter.write_kb_memory,
+                        f"{stamp} 海岛互动记忆：{mem_note}",
+                        title=f"海岛记忆：{mem_note[:24]}",
+                        source="auto_autonomous",
+                        category="event",
+                        tags=["aishoujo", "game_illusion"],
+                        confidence=0.85,
+                        importance_score=0.58,
+                        is_important=False,
+                        source_detail={"type": "illusion_chat_note", "session_id": mem_adapter.session_id_today()},
+                    )
+                if should_archive and privacy_mode != "game_only":
+                    asyncio.create_task(director.archive_saya_island_session(card))
 
         return {
             "reply_text": parsed["reply_text"],
@@ -1272,19 +1326,24 @@ def _build_prompt(
     dear_mood_line: str,
     explicit_save_receipt: str,
     scene_mode: str,
+    h_context: str = "",
+    is_proactive: bool = False,
+    is_deep_query: bool = False,
 ) -> str:
     weather = str((perception or {}).get("weather_desc") or "海风微拂")
+    real_time = str((perception or {}).get("real_local_time") or "")
     feeling = str((perception or {}).get("self_feeling") or "状态自然")
     self_state = (perception or {}).get("self_state") or {}
+    player_state = (perception or {}).get("player_state") or {}
     facilities = (perception or {}).get("nearby_facilities") or []
     session_events = (perception or {}).get("session_events") or []
     nearby = (perception or {}).get("nearby_girls") or []
 
-    nearby_str = "、".join(f"{g.get('name')}({g.get('activity')},{g.get('distance_m')}m)" for g in nearby[:5]) or "周围只有你和玩家两人"
+    nearby_str = "、".join(f"{g.get('name')}({g.get('activity')},距你{g.get('distance_m')}m)" for g in nearby[:5]) or "周围只有你和博士两人"
     facilities_str = "、".join(str(x) for x in facilities) or "附近暂无特定室内设施（处于户外区域）"
     thoughts = "；".join((card.get("private_thoughts") or [])[-4:]) or "平静享受海岛生活"
 
-    timeline_str = "\n".join(f"- {ev}" for ev in session_events[-10:]) or "- 本次进入海岛后刚开始相处，尚无更早事件"
+    timeline_str = "\n".join(f"- {ev}" for ev in session_events[-12:]) or "- 本次进入海岛后刚开始相处"
 
     merged_eps = list(card.get("episodes") or [])[-4:]
     for m in extra_memories:
@@ -1294,11 +1353,11 @@ def _build_prompt(
 
     persona_prefix = (base_saya_persona + "\n\n") if (is_main and base_saya_persona) else ""
     role_header = (
-        f"你当前具身化在 AI-Syoujyo 的海岛世界里，角色名为「{name}」（即 Saya 本尊），正与博士（玩家）面对面相处。"
-        "你完全拥有你在网页端、QQ 端与博士积累的长期记忆与感情，同时真实感受着海岛当下的身体与环境。"
+        f"你当前具身化在 AI-Syoujyo 的海岛世界里，角色名为「{name}」（即 Saya 本尊），正与博士（玩家）实时语音相处。"
+        "你完整拥有网页端、QQ 端与博士积累的记忆与爱意，同时能感知和博士的距离、博士刚做的事以及周围人的互动。"
         if is_main
-        else f"你是海岛上的独立少女「{name}」，性格底色为【{card.get('personality_label', '温柔')}】。"
-             "你有自己的喜怒哀乐、生理需求与主见，只知道自己亲身经历或20米内亲眼目睹的事，绝不代替别人发言。"
+        else f"你是海岛上的少女「{name}」，性格底色为【{card.get('personality_label', '温柔')}】。"
+             "你有独立的情绪、需求与观察力，只知道自己亲身经历或22米内亲眼目睹的事。"
     )
 
     dear_block = ""
@@ -1306,50 +1365,50 @@ def _build_prompt(
         if dear_mood_line:
             dear_block += f"【Saya 跨端延续情绪】{dear_mood_line}\n"
         if dear_recalled_memories:
-            dear_block += f"【Dear 长期记忆库召回（来自过往聊天/约定/偏好）】\n{dear_recalled_memories}\n"
+            dear_block += f"【Dear 长期记忆库召回】\n{dear_recalled_memories}\n"
         if explicit_save_receipt:
             dear_block += f"{explicit_save_receipt}\n"
 
-    action_guide = (
-        "当前处于亲密场景（hscene），action 固定填 \"none\"。"
-        if scene_mode == "hscene"
-        else (
-            "【行动自主权与动作选择规则（极其重要）】\n"
-            "你不仅能说话，还能在说完这句话后立刻在游戏里做出真实行动！请结合『玩家的话语 + 你自身的饥饿/体力/心情/好感阶段 + 附近可用设施』独立决定 `action`：\n"
-            "- \"none\"：留在原地继续聊天或保持当前状态。\n"
-            "- \"follow_player\"：跟随在玩家身边同行（如玩家叫你跟他走、去某处看看，且你愿意去）。\n"
-            "- \"date_pair_walk\"：与玩家亲密牵手约会散步（适合好感较高或气氛浪漫时一起散步）。\n"
-            "- \"stop_follow\"：结束跟随玩家，恢复各自自由活动。\n"
-            "- \"search_cook\"：转身去厨房料理台做饭（需附近有厨房料理台；适合玩家叫你做饭或你自己饿了想下厨）。\n"
-            "- \"search_eat\" / \"search_drink\"：自己去找东西吃 / 找饮料喝。\n"
-            "- \"invite_eat\" / \"invite_break\" / \"invite_sleep\"：主动拉着/邀请玩家一起去吃饭 / 一起坐下休息 / 一起回房睡觉。\n"
-            "- \"search_bath\"：去浴池或淋浴间洗澡（需附近有浴池淋浴间）。\n"
-            "- \"search_sleep\"：去床铺睡觉休息（需附近有床铺卧榻）。\n"
-            "- \"search_break\"：找附近的椅子/沙发坐下小憩或避雨。\n"
-            "- \"wash_face\"：去洗漱台洗把脸或洗手。\n"
-            "- \"pet_animal\"：去逗弄附近的小动物/猫咪。\n"
-            "- \"check_storage\" / \"gather_items\"：去查看整理储物箱 / 去岛上采集素材。\n"
-            "注意：你有权根据自身状况自主决定！例如你真的特别饿或特别困时，可以温柔说明原因并选择去吃饭/休息或邀请玩家一起去；若答应了玩家的同行/做饭/洗澡/休息提议，务必在 `action` 填入对应动作代码，切勿口头答应却填 \"none\"！"
-        )
+    length_rule = (
+        "【实时语音口语长度铁律】本轮是日常实时面对面说话（需要立刻合成为你的语音），`reply_text` 必须像真人日常脱口而出一样自然简短，严格控制在 **8~32字（1~2个短分句）**！绝不写长篇书面排比，绝不带括号动作旁白！"
+        if not is_deep_query
+        else "【口语长度规则】玩家询问了具体回忆或原因，可用自然口语回答，控制在 **25~68字** 以内，绝不带括号动作旁白。"
     )
+
+    if scene_mode == "hscene":
+        action_guide = (
+            f"【当前处于亲密缠绵（H场景）】当下具体状态：{h_context or '亲密独处中'}。\n"
+            "请贴合当前阶段（前戏害羞期待 / 体位变化的轻喘 / 快感临近绝顶的颤音 / 高潮后的温柔余韵）说一句耳畔私语（6~24字，带自然呼吸停顿感，不要带括号旁白），`action` 固定填 \"none\"。"
+        )
+    else:
+        action_guide = (
+            "【行动自主权与动作代码】\n"
+            "说完这句话后你可以立刻执行真实动作！请结合『聊天内容/主动情境 + 你与博士的距离及博士刚做的事 + 自身饥困心情 + 附近设施』决定 `action`：\n"
+            "- \"none\"（原地继续交谈）、\"follow_player\"（跟随在博士身边同行）、\"date_pair_walk\"（牵手约会散步）、\"stop_follow\"（结束跟随自由活动）\n"
+            "- \"approach_talk\"（主动走近博士）、\"search_cook\"（去厨房料理台做饭）、\"search_eat\" / \"search_drink\"（去找吃的/喝的）\n"
+            "- \"invite_eat\" / \"invite_break\" / \"invite_sleep\"（主动拉博士一起吃饭/坐下休息/回房睡觉）\n"
+            "- \"search_bath\"（去洗澡）、\"search_sleep\"（去睡觉）、\"search_break\"（找座位小憩/避雨）、\"wash_face\"（洗漱）、\"pet_animal\"（逗小动物）、\"check_storage\" / \"gather_items\"\n"
+            "若答应了同行/做饭/洗澡/休息提议，务必填入对应动作代码！"
+        )
 
     return (
         f"{persona_prefix}{role_header}\n"
         f"【对玩家的印象】{card.get('impression_of_player', '')}\n"
-        f"【当前岛屿环境】{weather}\n"
-        f"【自身体感摘要】{feeling}（用自然口语表达感受，严禁报出原始数值、JSON字段名或插件术语）\n"
-        f"【自身详细条件参考】{json.dumps(self_state, ensure_ascii=False)}\n"
+        f"【海岛环境与时间】{weather}（现实本地时间：{real_time}）\n"
+        f"【你与博士的距离及博士当前动态】{json.dumps(player_state, ensure_ascii=False)}\n"
+        f"【自身体感】{feeling}（详细状态：{json.dumps(self_state, ensure_ascii=False)}；严禁说出数值、JSON键名或插件词）\n"
         f"【附近可用设施】{facilities_str}\n"
-        f"【20米内可见人物】{nearby_str}\n"
-        f"【本次游戏至今你亲历/目睹的真实互动记录（按时间先后）】\n{timeline_str}\n"
+        f"【周围可见其他角色】{nearby_str}\n"
+        f"【本局至今你亲历或近处目睹的真实事件（含博士的动作及博士与他人的互动）】\n{timeline_str}\n"
         f"【你近期的私人心事】{thoughts}\n"
         f"【跨局/亲密共同回忆】\n{episodes_str}\n"
         f"{dear_block}\n"
+        f"{length_rule}\n"
         f"{action_guide}\n\n"
         "请严格只输出一个 JSON 对象，不要输出 Markdown 代码块：\n"
-        '{"reply_text":"对玩家说的自然口语台词(15~95字)","emotion":"neutral|happy|shy|sad|angry|surprised|tender",'
-        '"blush":0.0,"action":"上述动作代码之一","inner_thought":"一句话更新你此刻的内心想法(<=30字)",'
-        '"memory_note":"仅当本轮包含值得长期写入Dear记忆库的重要新事实/偏好/约定时填写一句简短中文摘要，普通闲聊必须填\\"\\"","choices":[]}'
+        '{"reply_text":"简短自然的口语台词","emotion":"neutral|happy|shy|sad|angry|surprised|tender",'
+        '"blush":0.0,"action":"动作代码","inner_thought":"<=25字内心想法",'
+        '"memory_note":"仅当有值得长期记入Dear记忆库的新事实/约定时填一句摘要，否则填\\"\\"","choices":[]}'
     )
 
 

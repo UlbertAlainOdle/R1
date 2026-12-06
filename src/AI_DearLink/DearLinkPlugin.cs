@@ -13,12 +13,18 @@ namespace DearLink.AI
     {
         public const string PluginGuid = "local.dear.ailink";
         public const string PluginName = "AI1116 Dear Link";
-        public const string PluginVersion = "2.0.0";
+        public const string PluginVersion = "3.0.0";
 
         internal static ManualLogSource Log;
         internal static ConfigEntry<bool> EnabledEntry;
         internal static ConfigEntry<bool> AutonomousBehaviorEntry;
+        internal static ConfigEntry<bool> AutoOpenOnContactEntry;
+        internal static ConfigEntry<bool> EnableProactiveSpeechEntry;
         internal static ConfigEntry<bool> AllowHSceneWhisperEntry;
+        internal static ConfigEntry<bool> EnableHSceneProactiveEntry;
+        internal static ConfigEntry<bool> SoftCourtesyOtherGirlsEntry;
+        internal static ConfigEntry<bool> AllowModelSwitchFocusEntry;
+        internal static ConfigEntry<string> NativeVoiceBalanceEntry;
         internal static ConfigEntry<int> AutonomousIntervalSecondsEntry;
         internal static ConfigEntry<string> BridgeUrlEntry;
         internal static ConfigEntry<KeyboardShortcut> OpenInputShortcut;
@@ -32,25 +38,37 @@ namespace DearLink.AI
         {
             Log = Logger;
             EnabledEntry = Config.Bind("General", "Enabled", true,
-                "启用 DearLink 游戏对话与角色联动总开关。关闭后不拦截任何菜单或行为。");
+                "启用 DearLink 游戏对话与角色联动总开关。关闭后不拦截任何菜单、语音或行为。");
             AutonomousBehaviorEntry = Config.Bind("General", "AutonomousBehavior", true,
-                "允许 AI 角色根据自身状态、环境与想法自主做出合理行动与互动决策（保留原版生存红线）。");
-            AllowHSceneWhisperEntry = Config.Bind("General", "AllowHSceneWhisper", false,
-                "是否允许在 H 场景中开启自由聊天输入条（默认关闭，H 场景仅在结束后静默记录亲密回忆，不打断演出）。");
-            AutonomousIntervalSecondsEntry = Config.Bind("General", "AutonomousDecisionIntervalSeconds", 45,
+                "允许当前主控 AI 角色根据自身状态、环境与想法自主做出合理行动与互动决策。");
+            AutoOpenOnContactEntry = Config.Bind("General", "AutoOpenOnContact", true,
+                "与角色接触开启面对面交流时自动呼出对话条并触发 AI 主动问候（无需手动点选菜单）。");
+            EnableProactiveSpeechEntry = Config.Bind("General", "EnableProactiveSpeech", true,
+                "允许 AI 主控角色根据现实/游戏时间、走近接触、天气变化与玩家刚完成的动作主动开口搭话。");
+            AllowHSceneWhisperEntry = Config.Bind("HScene", "AllowHSceneWhisper", true,
+                "允许在 H 场景中按 V 语音或按 Enter 进行耳畔私语（不会自动弹出打字框遮挡 H 操作）。");
+            EnableHSceneProactiveEntry = Config.Bind("HScene", "EnableHSceneProactiveWhispers", true,
+                "允许在 H 场景各阶段（前戏开始、变换体位、快感濒临高潮、高潮余韵）主动发出贴合情境的私语与语音。");
+            SoftCourtesyOtherGirlsEntry = Config.Bind("MultiGirl", "SoftCourtesyForOtherGirls", true,
+                "单主控礼让模式：除当前主控角色外的其余少女进入轻微控制模式（保持原版吃睡洗生态，但禁止上前强行搭话打断玩家与主控角色的互动）。");
+            AllowModelSwitchFocusEntry = Config.Bind("MultiGirl", "AllowModelSwitchControlledGirl", false,
+                "是否允许大模型根据情境（如当前角色去睡觉/洗澡或远离玩家，而另一名少女就在玩家身旁）自行决定切换当前主控角色。可在 Ctrl+K 面板随时开关。");
+            NativeVoiceBalanceEntry = Config.Bind("Voice", "NativeVoiceBalance", "auto_saya_only",
+                "Saya 语音与原版游戏日配平衡策略：auto_saya_only（默认：Saya 的 TTS 在线时自动静音其原版日配防双声重叠，TTS 离线时恢复原版）、keep_both（保留双语音）。");
+            AutonomousIntervalSecondsEntry = Config.Bind("General", "AutonomousDecisionIntervalSeconds", 42,
                 new ConfigDescription(
-                    "海岛自由活动时 AI 角色自主思考下一步行动的最小间隔秒数。",
+                    "自由活动时主控角色自主思考下一步行动的最小间隔秒数。",
                     new AcceptableValueRange<int>(20, 180)));
             BridgeUrlEntry = Config.Bind("General", "BridgeUrl", "http://127.0.0.1:18765",
                 "本机 DearLink Local Bridge 地址（仅限 127.0.0.1 回环）。");
 
             OpenInputShortcut = Config.Bind("Hotkeys", "OpenChatInput", new KeyboardShortcut(KeyCode.Return),
-                "走近少女时呼出自由交谈输入条（默认主键盘 Enter，避开小键盘 KeypadEnter）。");
+                "走近少女时手动呼出自由交谈输入条（默认主键盘 Enter）。");
             PushToTalkKeyEntry = Config.Bind("Hotkeys", "PushToTalkKey", KeyCode.V,
-                "按住说话热键（默认 V 键，松开自动识别并发送，避开鼠标侧键与所有现有插件）。");
+                "按住说话热键（默认 V 键，松开自动识别并发送）。");
             ControlPanelShortcut = Config.Bind("Hotkeys", "ToggleControlPanel",
                 new KeyboardShortcut(KeyCode.K, KeyCode.LeftControl),
-                "打开/关闭 DearLink 游戏内控制与主角绑定面板（默认 LeftCtrl + K）。");
+                "打开/关闭 DearLink 游戏内控制面板（默认 LeftCtrl + K）。");
             EmergencyReleaseShortcut = Config.Bind("Hotkeys", "EmergencyRelease",
                 new KeyboardShortcut(KeyCode.Backspace, KeyCode.LeftControl),
                 "一键急停释放所有 AI 行为租约并恢复纯原版行为树（默认 LeftCtrl + Backspace）。");
@@ -60,7 +78,7 @@ namespace DearLink.AI
             try
             {
                 harmony.PatchAll(typeof(DearLinkPlugin).Assembly);
-                Log.LogInfo(PluginName + " " + PluginVersion + " loaded. Enter=Chat, Hold V=Voice, Ctrl+K=Panel, Ctrl+Backspace=Release.");
+                Log.LogInfo(PluginName + " " + PluginVersion + " loaded.");
             }
             catch (Exception ex)
             {
@@ -100,6 +118,8 @@ namespace DearLink.AI
             if (EnabledEntry == null || !EnabledEntry.Value)
                 return;
 
+            BridgeClient.PollStatusPeriodically();
+
             if (EmergencyReleaseShortcut != null && EmergencyReleaseShortcut.Value.IsDown())
             {
                 PerceptionAndArbiter.ReleaseAllLeases(true);
@@ -110,6 +130,7 @@ namespace DearLink.AI
 
             NativeDialogueUI.Tick();
             DearLinkPanel.Tick();
+            HSceneLinkage.Tick();
             PerceptionAndArbiter.Tick();
 
             if (NativeDialogueUI.IsInputFocused)

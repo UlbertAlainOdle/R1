@@ -47,7 +47,7 @@ saya-legacy-web-review.service (127.0.0.1:8000 -> saya-next/scripts/legacy-web-a
 git clone https://github.com/UlbertAlainOdle/R1.git ~/R1
 python3 ~/R1/spark_bundle/spark_patch_tool.py install ~/Dear
 
-# 已接入 v1.0 升级到 v2.0（保留原 Token 与原备份 SHA-256，幂等覆盖更新）：
+# 已接入旧版升级到最新版 v3.0（保留原 Token 与原备份 SHA-256，幂等覆盖更新）：
 git -C ~/R1 pull
 python3 ~/R1/spark_bundle/spark_patch_tool.py install ~/Dear
 systemctl --user stop saya-legacy-web-review.service || true

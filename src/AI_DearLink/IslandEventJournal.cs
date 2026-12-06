@@ -4,7 +4,6 @@ using System.Text;
 using AIProject;
 using AIProject.Definitions;
 using AIProject.SaveData;
-using AIProject.UI;
 using HarmonyLib;
 using Manager;
 using UnityEngine;
@@ -24,24 +23,31 @@ namespace DearLink.AI
     }
 
     /// <summary>
-    /// Tracks real-time interactions and life events occurring during the AI-Syoujyo session
-    /// with a 20m sensory witness circle so each girl remembers everything she personally
-    /// experienced or witnessed in-game up to the current moment.
+    /// Tracks real-time interactions, player actions (fishing, cooking, crafting, building, photos,
+    /// storage, harvesting), and third-party girl interactions within a 22m sensory witness circle.
     /// </summary>
     internal static class IslandEventJournal
     {
-        private const int MaxEntries = 60;
+        private const int MaxEntries = 75;
         private const float WitnessRadiusMeters = 22f;
 
         private static readonly List<IslandEventRecord> Entries = new List<IslandEventRecord>();
         private static readonly Dictionary<int, State.Type> LastAgentState = new Dictionary<int, State.Type>();
         private static readonly Dictionary<string, float> DedupWindow = new Dictionary<string, float>();
         private static Weather lastWeather = (Weather)(-1);
+        private static string lastPlayerStateName = string.Empty;
+
+        internal static string LastCompletedPlayerAction = string.Empty;
+        internal static float LastCompletedPlayerActionUnscaled = -999f;
+        internal static Weather LastWeatherChange = (Weather)(-1);
+        internal static float LastWeatherChangeUnscaled = -999f;
 
         internal static void ClearOnMapUnload()
         {
             LastAgentState.Clear();
             lastWeather = (Weather)(-1);
+            lastPlayerStateName = string.Empty;
+            LastCompletedPlayerAction = string.Empty;
         }
 
         internal static void Tick()
@@ -56,9 +62,35 @@ namespace DearLink.AI
                 {
                     if ((int)lastWeather >= 0 && sim.Weather != lastWeather)
                     {
+                        LastWeatherChange = sim.Weather;
+                        LastWeatherChangeUnscaled = Time.unscaledTime;
                         RecordGlobalEvent("岛上天气转为" + DescribeWeatherShort(sim.Weather));
                     }
                     lastWeather = sim.Weather;
+                }
+
+                // Track Doctor's (Player's) own actions within nearby girls' 22m field of view!
+                PlayerActor player = Map.Instance.Player;
+                if (player != null && player.PlayerController != null && player.PlayerController.State != null)
+                {
+                    string stName = player.PlayerController.State.GetType().Name;
+                    if (stName != lastPlayerStateName)
+                    {
+                        string prevLabel = DescribeNotablePlayerState(lastPlayerStateName);
+                        if (!string.IsNullOrEmpty(prevLabel) && stName == "Normal")
+                        {
+                            LastCompletedPlayerAction = prevLabel;
+                            LastCompletedPlayerActionUnscaled = Time.unscaledTime;
+                            RecordPlayerObservation(player, "刚刚结束了" + prevLabel, 12f);
+                        }
+
+                        string curLabel = DescribeNotablePlayerState(stName);
+                        if (!string.IsNullOrEmpty(curLabel))
+                        {
+                            RecordPlayerObservation(player, "正在" + curLabel, 18f);
+                        }
+                        lastPlayerStateName = stName;
+                    }
                 }
 
                 foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
@@ -86,6 +118,82 @@ namespace DearLink.AI
             catch
             {
             }
+        }
+
+        internal static string DescribeNotablePlayerState(string stateClassName)
+        {
+            switch (stateClassName ?? string.Empty)
+            {
+                case "Fishing": return "在水边钓鱼";
+                case "Cook":
+                case "Kitchen": return "在料理台下厨做饭";
+                case "Craft": return "在工作台合成制作物品";
+                case "Housing": return "建造布置房屋与家具";
+                case "Harvest":
+                case "ChickenCoopMenu": return "收获农作物与照料养殖";
+                case "Search": return "在附近翻找采集岛屿素材";
+                case "CatchAnimal": return "捕捉岛上的小动物";
+                case "ItemBox":
+                case "Pantry": return "翻看整理储物箱";
+                case "Photo": return "举起相机拍照";
+                case "DressRoom":
+                case "ClothChange": return "整理更换服装";
+                case "Sleep":
+                case "DateSleep": return "躺在床上休息";
+                case "Lie":
+                case "Break":
+                case "DateBreak": return "坐下或躺着小憩";
+                case "DateEat": return "与同伴一起进餐";
+                case "Onbu": return "背着少女走动";
+                default: return string.Empty;
+            }
+        }
+
+        internal static string DescribeLivePlayerActivity(PlayerActor player)
+        {
+            if (player == null)
+                return "未知";
+            AgentActor comm = player.CommCompanion as AgentActor;
+            if (comm != null)
+                return "正与「" + comm.CharaName + "」面对面交谈";
+            AgentActor partner = player.Partner as AgentActor;
+            if (partner != null)
+                return "正与「" + partner.CharaName + "」结伴同行";
+            if (player.PlayerController != null && player.PlayerController.State != null)
+            {
+                string st = player.PlayerController.State.GetType().Name;
+                string notable = DescribeNotablePlayerState(st);
+                if (!string.IsNullOrEmpty(notable))
+                    return "正在" + notable;
+                if (st == "WMap")
+                    return "正在查看海岛地图";
+                if (st == "Menu")
+                    return "正在整理随身背包";
+            }
+            return "正在海岛上自由活动";
+        }
+
+        internal static void RecordPlayerObservation(PlayerActor player, string phrase, float dedupSeconds)
+        {
+            if (player == null || string.IsNullOrEmpty(phrase))
+                return;
+            if (IsDuplicate("player:" + phrase, dedupSeconds))
+                return;
+
+            HashSet<string> witnesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            CollectWitnessesAround(player.Position, witnesses);
+            if (witnesses.Count == 0)
+                return;
+
+            PushEntry(new IslandEventRecord
+            {
+                UnscaledTime = Time.unscaledTime,
+                GameTimeLabel = GetClockLabel(),
+                SubjectGirl = string.Empty,
+                Description = "博士（玩家）" + phrase,
+                IsGlobal = false,
+                Witnesses = witnesses
+            });
         }
 
         internal static void RecordGlobalEvent(string description)
@@ -159,15 +267,15 @@ namespace DearLink.AI
                 : (girl != null ? girl.CharaName : "她");
 
             string uShort = Clip(userText, 36);
-            string rShort = Clip(replyText, 44);
+            string rShort = Clip(replyText, 42);
             string actLabel = DescribeIntentChinese(action);
 
             StringBuilder desc = new StringBuilder(160);
-            if (!string.IsNullOrEmpty(uShort))
+            if (!string.IsNullOrEmpty(uShort) && !uShort.StartsWith("[PROACTIVE"))
                 desc.Append("玩家对「").Append(name).Append("」说：“").Append(uShort).Append("”，");
-            desc.Append("「").Append(name).Append("」回应：“").Append(rShort).Append("”");
+            desc.Append("「").Append(name).Append("」说：“").Append(rShort).Append("”");
             if (!string.IsNullOrEmpty(actLabel))
-                desc.Append("（随后决定：").Append(actLabel).Append("）");
+                desc.Append("（随后：").Append(actLabel).Append("）");
 
             HashSet<string> witnesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             witnesses.Add(name);
@@ -196,16 +304,18 @@ namespace DearLink.AI
             for (int i = Entries.Count - 1; i >= 0 && list.Count < maxItems; i--)
             {
                 IslandEventRecord rec = Entries[i];
-                bool include = rec.IsGlobal
-                    || string.IsNullOrEmpty(girlName)
-                    || string.Equals(rec.SubjectGirl, girlName, StringComparison.OrdinalIgnoreCase)
-                    || (rec.Witnesses != null && rec.Witnesses.Contains(girlName));
+                bool isSelf = !string.IsNullOrEmpty(girlName)
+                    && string.Equals(rec.SubjectGirl, girlName, StringComparison.OrdinalIgnoreCase);
+                bool isWitness = rec.Witnesses != null && !string.IsNullOrEmpty(girlName) && rec.Witnesses.Contains(girlName);
+                bool include = rec.IsGlobal || string.IsNullOrEmpty(girlName) || isSelf || isWitness;
 
                 if (!include)
                     continue;
 
-                string line = "[" + rec.GameTimeLabel + "] " + rec.Description;
-                list.Add(line);
+                string prefix = (!rec.IsGlobal && !isSelf && !string.IsNullOrEmpty(rec.SubjectGirl))
+                    ? "（你在近处亲眼目睹）"
+                    : string.Empty;
+                list.Add("[" + rec.GameTimeLabel + "] " + prefix + rec.Description);
             }
             list.Reverse();
             return list;
@@ -273,7 +383,7 @@ namespace DearLink.AI
             if (DedupWindow.TryGetValue(key, out prev) && (now - prev) < windowSeconds)
                 return true;
             DedupWindow[key] = now;
-            if (DedupWindow.Count > 200)
+            if (DedupWindow.Count > 240)
                 DedupWindow.Clear();
             return false;
         }
@@ -336,8 +446,8 @@ namespace DearLink.AI
                 case "1": kind = "受到了玩家的夸奖称赞"; break;
                 case "3": kind = "向玩家倾诉了近况想法"; break;
                 case "4":
-                case "6": kind = "与玩家进行了亲近互动交流"; break;
-                default: kind = "与玩家进行了日常寒暄交谈"; break;
+                case "6": kind = "与玩家进行了亲近肢体/话题互动"; break;
+                default: kind = "与玩家进行了日常交谈"; break;
             }
             IslandEventJournal.RecordActorEvent(__instance, kind, 10f);
         }
@@ -372,7 +482,7 @@ namespace DearLink.AI
         {
             if (DearLinkPlugin.EnabledEntry == null || !DearLinkPlugin.EnabledEntry.Value || __instance == null)
                 return;
-            IslandEventJournal.RecordActorEvent(__instance, isDate ? "开始与玩家约会同行" : "开始跟随在玩家身边同行", 12f);
+            IslandEventJournal.RecordActorEvent(__instance, isDate ? "开始与玩家牵手约会同行" : "开始跟随在玩家身边同行", 12f);
         }
     }
 
