@@ -213,9 +213,9 @@ namespace DearLink.AI
     [HarmonyPatch(typeof(ChaControl), "SetVoiceTransform", new Type[] { typeof(Transform) })]
     internal static class ProtectCustomLipSyncTransformPatch
     {
-        private static bool Prefix(ChaControl __instance, Transform trf)
+        private static bool Prefix(ChaControl __instance, Transform trfVoice)
         {
-            return !VoiceCoordinator.ShouldProtectCustomLipSync(__instance, trf);
+            return !VoiceCoordinator.ShouldProtectCustomLipSync(__instance, trfVoice);
         }
     }
 }

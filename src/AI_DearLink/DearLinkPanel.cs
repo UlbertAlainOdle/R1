@@ -293,7 +293,7 @@ namespace DearLink.AI
             rt.sizeDelta = new Vector2(480f, 476f);
             panelObj.GetComponent<Image>().color = new Color32(24, 27, 34, 240);
 
-            CreateLabel(panelObj.transform, "DearLink v3.0 联动与主控角色面板  (LeftCtrl + K)", 16f, -8f, 400f, 24f, 15, TextAnchor.MiddleLeft, new Color32(245, 222, 170, 255));
+            CreateLabel(panelObj.transform, "DearLink v3.0 联动与主控角色面板  (Ctrl+K 或 F8)", 16f, -8f, 412f, 24f, 15, TextAnchor.MiddleLeft, new Color32(245, 222, 170, 255));
             CreateButton(panelObj.transform, "×", 438f, -8f, 28f, 22f, () =>
             {
                 NativeDialogueUI.MarkEscapeSuppressed();

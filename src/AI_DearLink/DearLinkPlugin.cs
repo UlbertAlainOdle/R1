@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -33,6 +34,7 @@ namespace DearLink.AI
         internal static ConfigEntry<KeyboardShortcut> EmergencyReleaseShortcut;
 
         private Harmony harmony;
+        private float lastPanelToggleUnscaled = -10f;
 
         private void Awake()
         {
@@ -68,23 +70,31 @@ namespace DearLink.AI
                 "按住说话热键（默认 V 键，松开自动识别并发送）。");
             ControlPanelShortcut = Config.Bind("Hotkeys", "ToggleControlPanel",
                 new KeyboardShortcut(KeyCode.K, KeyCode.LeftControl),
-                "打开/关闭 DearLink 游戏内控制面板（默认 LeftCtrl + K）。");
+                "打开/关闭 DearLink 游戏内控制面板（同时支持左右 Ctrl+K 与 F8 备用单键）。");
             EmergencyReleaseShortcut = Config.Bind("Hotkeys", "EmergencyRelease",
                 new KeyboardShortcut(KeyCode.Backspace, KeyCode.LeftControl),
                 "一键急停释放所有 AI 行为租约并恢复纯原版行为树（默认 LeftCtrl + Backspace）。");
 
             BridgeClient.InitializePaths();
             harmony = new Harmony(PluginGuid);
-            try
+            int patchedCount = 0;
+            Type[] allTypes = typeof(DearLinkPlugin).Assembly.GetTypes();
+            for (int i = 0; i < allTypes.Length; i++)
             {
-                harmony.PatchAll(typeof(DearLinkPlugin).Assembly);
-                Log.LogInfo(PluginName + " " + PluginVersion + " loaded.");
+                Type t = allTypes[i];
+                if (t.GetCustomAttributes(typeof(HarmonyPatch), false).Length == 0)
+                    continue;
+                try
+                {
+                    harmony.PatchAll(t);
+                    patchedCount++;
+                }
+                catch (Exception ex)
+                {
+                    Log.LogError("Failed to patch " + t.Name + ": " + ex.Message);
+                }
             }
-            catch (Exception ex)
-            {
-                harmony.UnpatchAll(PluginGuid);
-                Log.LogError("Failed to patch; cleanly unpatched: " + ex);
-            }
+            Log.LogInfo(PluginName + " " + PluginVersion + " loaded (" + patchedCount + " Harmony patch classes active). Ctrl+K / F8=Panel, Enter=Chat, Hold V=Voice.");
         }
 
         private void OnDestroy()
@@ -94,6 +104,14 @@ namespace DearLink.AI
             DearLinkPanel.Dispose();
             if (harmony != null)
                 harmony.UnpatchAll(PluginGuid);
+        }
+
+        private void TryTogglePanelDebounced()
+        {
+            if ((Time.unscaledTime - lastPanelToggleUnscaled) < 0.25f)
+                return;
+            lastPanelToggleUnscaled = Time.unscaledTime;
+            DearLinkPanel.Toggle();
         }
 
         private void OnGUI()
@@ -108,7 +126,20 @@ namespace DearLink.AI
             if (NativeDialogueUI.HandleGuiEvent(ev))
                 return;
 
-            DearLinkPanel.HandleGuiEvent(ev);
+            if (DearLinkPanel.HandleGuiEvent(ev))
+                return;
+
+            // Reliable fallback for Ctrl+K (Left or Right Ctrl) and F8 via IMGUI Event,
+            // bypassing InputHotkeyBlock and LeftCtrl modifier quirks.
+            if (ev.type == UnityEngine.EventType.KeyDown && !NativeDialogueUI.IsInputFocused)
+            {
+                bool ctrlHeld = ev.control || UnityEngine.Input.GetKey(KeyCode.LeftControl) || UnityEngine.Input.GetKey(KeyCode.RightControl);
+                if ((ctrlHeld && ev.keyCode == KeyCode.K) || ev.keyCode == KeyCode.F8)
+                {
+                    TryTogglePanelDebounced();
+                    ev.Use();
+                }
+            }
         }
 
         private void Update()
@@ -136,9 +167,12 @@ namespace DearLink.AI
             if (NativeDialogueUI.IsInputFocused)
                 return;
 
-            if (ControlPanelShortcut != null && ControlPanelShortcut.Value.IsDown())
+            bool ctrlDown = UnityEngine.Input.GetKey(KeyCode.LeftControl) || UnityEngine.Input.GetKey(KeyCode.RightControl);
+            if ((ControlPanelShortcut != null && ControlPanelShortcut.Value.IsDown())
+                || (ctrlDown && UnityEngine.Input.GetKeyDown(KeyCode.K))
+                || UnityEngine.Input.GetKeyDown(KeyCode.F8))
             {
-                DearLinkPanel.Toggle();
+                TryTogglePanelDebounced();
                 return;
             }
 

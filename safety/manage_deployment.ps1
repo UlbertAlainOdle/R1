@@ -41,15 +41,28 @@ function Compare-TreeWithBaseline([string]$label, [string]$baseDir, $expectedIte
     if ($resolved) {
         Get-ChildItem -Path $resolved -Recurse -File | ForEach-Object {
             $rel = $_.FullName.Substring($resolved.Length).TrimStart('\', '/')
-            $actualMap[$rel] = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash
+            try {
+                $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+                $actualMap[$rel] = [ordered]@{ locked = $false; sha256 = $hash; size = $_.Length }
+            } catch [System.IO.IOException] {
+                # Game process currently holds an exclusive handle on runtime archive (e.g. Arc.kpk)
+                $actualMap[$rel] = [ordered]@{ locked = $true; sha256 = ''; size = $_.Length }
+            }
         }
     }
     $issues = New-Object System.Collections.Generic.List[string]
     foreach ($item in $expectedItems) {
         if (-not $actualMap.ContainsKey($item.relPath)) {
             $issues.Add("[$label] MISSING baseline file: $($item.relPath)")
-        } elseif ((-not $allowSaveUpdates) -and ($actualMap[$item.relPath] -ne $item.sha256)) {
-            $issues.Add("[$label] MODIFIED baseline file: $($item.relPath)")
+        } else {
+            $entry = $actualMap[$item.relPath]
+            if ($entry.locked) {
+                if ($entry.size -ne $item.size) {
+                    $issues.Add("[$label] MODIFIED locked baseline file size: $($item.relPath)")
+                }
+            } elseif ((-not $allowSaveUpdates) -and ($entry.sha256 -ne $item.sha256)) {
+                $issues.Add("[$label] MODIFIED baseline file: $($item.relPath)")
+            }
         }
         [void]$actualMap.Remove($item.relPath)
     }
