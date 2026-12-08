@@ -12,6 +12,7 @@ using AIProject.Scene;
 using HarmonyLib;
 using Manager;
 using UnityEngine;
+using UnityEngine.AI;
 using GameResources = Manager.Resources;
 using Map = Manager.Map;
 using Path = System.IO.Path;
@@ -38,21 +39,28 @@ namespace DearLink.AI
         public string Intent;
         public string SpeakerName;
         public string ReplyText;
+        public int Stage; // 0 = wait then exit comm; 1 = wait 0.16s after comm exit then execute intent
         public float ExecuteAtUnscaledTime;
     }
 
     internal static class PerceptionAndArbiter
     {
-        private const float SensoryRadiusMeters = 22f;
-        private const float FacilityScanRadiusMeters = 52f;
+        private const float SensoryRadiusMeters = 24f;
+        private const float FacilityScanRadiusMeters = 55f;
         private const float TeleportJumpThresholdMeters = 4.5f;
-        private const float LeaseDurationSeconds = 60f;
-        private const float StallWindowScaledSeconds = 10f;
+        private const float LeaseDurationSeconds = 65f;
+        private const float LeaseArrivalGraceSeconds = 3.2f;
+        private const float StallWindowScaledSeconds = 12f;
         private const float StallMinMoveMeters = 0.35f;
         private const float PerceptionSyncIntervalUnscaled = 6f;
+        private const float FeelingRepeatCooldownSeconds = 600f; // 10 min sensory adaptation cooldown
 
         private static readonly MethodInfo EndCommunicationMethod = AccessTools.Method(typeof(AgentActor), "EndCommunication");
         private static readonly MethodInfo ActivatePairingMethod = AccessTools.Method(typeof(AgentActor), "ActivatePairing", new Type[] { typeof(int), typeof(bool) });
+        private static readonly MethodInfo ScheduledDesireSetter = AccessTools.PropertySetter(typeof(AgentActor), "ScheduledDesire");
+        private static readonly FieldInfo ActorScheduleField = AccessTools.Field(typeof(Actor), "_schedule");
+        private static readonly FieldInfo ColdBorderField = AccessTools.Field(typeof(AgentProfile), "_coldTempBorder");
+        private static readonly FieldInfo HotBorderField = AccessTools.Field(typeof(AgentProfile), "_hotTempBorder");
 
         private static readonly Dictionary<int, Vector3> LastPositions = new Dictionary<int, Vector3>();
         private static readonly Dictionary<int, ActionLease> ActiveLeases = new Dictionary<int, ActionLease>();
@@ -72,13 +80,20 @@ namespace DearLink.AI
         private static int activeControlledActorKey = -1;
         private static float lastCourtesySweepUnscaled;
 
-        // Proactive Time / Proximity / Observation Triggers
+        // Proactive Time / Proximity / Special Event Triggers + Adaptive Anti-Annoyance Backoff
         private static bool wasOutsideCloseContact = true;
         private static float lastProactiveFiredUnscaled = -999f;
+        private static int unansweredProactiveCount;
         private static float lastRealLateNightCareUnscaled = -3600f;
         private static string lastGameTimeSlotKey = string.Empty;
         private static float lastCommentedPlayerActionUnscaled = -999f;
         private static float lastCommentedWeatherUnscaled = -999f;
+
+        // Sensory Adaptation Cooldowns (prevents repeating "我好饿" / "好累" on every turn!)
+        private static float lastHungerMentionUnscaled = -9999f;
+        private static float lastTiredMentionUnscaled = -9999f;
+        private static float lastDirtyMentionUnscaled = -9999f;
+        private static float lastTempMentionUnscaled = -9999f;
 
         internal static bool IsMapReady()
         {
@@ -95,6 +110,26 @@ namespace DearLink.AI
             return Singleton<HSceneManager>.IsInstance() && HSceneManager.isHScene;
         }
 
+        internal static void NotifyUserSpoke()
+        {
+            unansweredProactiveCount = 0;
+        }
+
+        internal static void NotifyTopicMentionedInSpeech(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return;
+            float now = Time.unscaledTime;
+            if (ContainsAny(text, new[] { "饿", "肚子", "吃饭", "吃点", "食物", "料理", "做饭" }))
+                lastHungerMentionUnscaled = now;
+            if (ContainsAny(text, new[] { "累", "疲倦", "困", "睡", "歇会", "休息" }))
+                lastTiredMentionUnscaled = now;
+            if (ContainsAny(text, new[] { "汗", "洗澡", "沐浴", "泡澡", "黏糊" }))
+                lastDirtyMentionUnscaled = now;
+            if (ContainsAny(text, new[] { "冷", "热", "凉", "晒" }))
+                lastTempMentionUnscaled = now;
+        }
+
         internal static int FindActorKey(AgentActor actor)
         {
             if (actor == null || !IsMapReady())
@@ -109,9 +144,8 @@ namespace DearLink.AI
 
         internal static int GetActiveControlledActorKey()
         {
-            AgentActor girl;
             int key;
-            girl = GetActiveControlledGirl(out key);
+            AgentActor girl = GetActiveControlledGirl(out key);
             return girl != null ? key : -1;
         }
 
@@ -135,7 +169,6 @@ namespace DearLink.AI
                 return current;
             }
 
-            // Default to the island girl bound as Saya; otherwise first valid island girl
             int firstKey = -1;
             AgentActor firstGirl = null;
             foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
@@ -174,7 +207,6 @@ namespace DearLink.AI
             if (activeControlledActorKey == actorKey)
                 return;
 
-            // Release any active navigation lease on the previous controlled girl so she returns to natural life
             if (activeControlledActorKey >= 0 && ActiveLeases.ContainsKey(activeControlledActorKey))
             {
                 AgentActor prev;
@@ -184,6 +216,7 @@ namespace DearLink.AI
 
             activeControlledActorKey = actorKey;
             wasOutsideCloseContact = true;
+            unansweredProactiveCount = 0;
             DearLinkPlugin.Log.LogInfo("[DearLink] Active controlled character -> " + target.CharaName + " (" + reason + ")");
         }
 
@@ -191,8 +224,7 @@ namespace DearLink.AI
         {
             if (girl == null || key < 0)
                 return;
-            // If user explicitly walked up and opened communication with a girl, and either she is Saya
-            // OR user hasn't locked focus elsewhere, adopt her smoothly when model-switch is allowed!
+            unansweredProactiveCount = 0;
             if (VoiceCoordinator.IsSayaCharacter(girl.ChaControl))
             {
                 activeControlledActorKey = key;
@@ -203,23 +235,60 @@ namespace DearLink.AI
             }
         }
 
-        internal static bool ShouldBlockOtherGirlInterruption(AgentActor candidate, Desire.ActionType incomingMode)
+        /// <summary>
+        /// Complete classification of ALL 27 player-targeting courtship, seduction, reverse-rape,
+        /// H-invitation, co-sleep/yobai, date-invitation, gift/gimme pestering, and forced encounter modes.
+        /// Non-active girls are still 100% free to eat, cook, bathe, sleep, gather, and socialize with OTHER NPC girls!
+        /// </summary>
+        internal static bool IsPlayerIntrusiveActionType(Desire.ActionType mode)
+        {
+            switch (mode)
+            {
+                // Courtship / H / Seduction / Yobai / Reverse-Rape
+                case Desire.ActionType.SearchH:
+                case Desire.ActionType.SearchRevRape:
+                case Desire.ActionType.ReverseRape:
+                case Desire.ActionType.TakeHPoint:
+                case Desire.ActionType.InviteSleepH:
+                case Desire.ActionType.TakeSleepHPoint:
+                case Desire.ActionType.ComeSleepTogether:
+                case Desire.ActionType.ChaseYobai:
+                // Unsolicited Co-Activity / Date Invitations to Player
+                case Desire.ActionType.InviteSleep:
+                case Desire.ActionType.TakeSleepPoint:
+                case Desire.ActionType.InviteEat:
+                case Desire.ActionType.TakeEatPoint:
+                case Desire.ActionType.InviteBreak:
+                case Desire.ActionType.TakeBreakPoint:
+                case Desire.ActionType.ChaseToPairWalk:
+                // Forced Talk / Gift / Gimme / Peeping / Yandere Interruptions
+                case Desire.ActionType.SearchPlayerToTalk:
+                case Desire.ActionType.ChaseToTalk:
+                case Desire.ActionType.Encounter:
+                case Desire.ActionType.WithPlayer:
+                case Desire.ActionType.SearchGift:
+                case Desire.ActionType.GiftForceEncounter:
+                case Desire.ActionType.GiftStandby:
+                case Desire.ActionType.SearchBirthdayGift:
+                case Desire.ActionType.BirthdayGift:
+                case Desire.ActionType.SearchGimme:
+                case Desire.ActionType.Ovation:
+                case Desire.ActionType.PhotoEncounter:
+                case Desire.ActionType.FoundPeeping:
+                case Desire.ActionType.YandereWarp:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        internal static bool IsCourtesyProtectedNonActiveGirl(AgentActor candidate)
         {
             if (DearLinkPlugin.EnabledEntry == null || !DearLinkPlugin.EnabledEntry.Value)
                 return false;
             if (DearLinkPlugin.SoftCourtesyOtherGirlsEntry == null || !DearLinkPlugin.SoftCourtesyOtherGirlsEntry.Value)
                 return false;
             if (!IsMapReady() || candidate == null)
-                return false;
-
-            bool isIntrusiveMode = incomingMode == Desire.ActionType.SearchPlayerToTalk
-                || incomingMode == Desire.ActionType.ChaseToTalk
-                || incomingMode == Desire.ActionType.Encounter
-                || incomingMode == Desire.ActionType.GiftForceEncounter
-                || incomingMode == Desire.ActionType.Ovation
-                || incomingMode == Desire.ActionType.PhotoEncounter;
-
-            if (!isIntrusiveMode)
                 return false;
 
             int activeKey;
@@ -231,15 +300,58 @@ namespace DearLink.AI
             if (player == null)
                 return false;
 
-            // Never interrupt if player is explicitly talking to candidate herself
-            if (player.CommCompanion == candidate)
+            // Never block if the player explicitly initiated conversation or pairing with this candidate!
+            if (player.CommCompanion == candidate || player.Partner == candidate)
                 return false;
 
-            // Block interruption whenever player is in ANY communication OR within 15m of the active controlled girl!
-            if (player.CommCompanion != null || Vector3.Distance(player.Position, activeGirl.Position) <= 15f)
-                return true;
+            return true;
+        }
 
-            return false;
+        /// <summary>
+        /// Politely treats a non-active girl's courtship / invitation / approach as "already declined":
+        /// clears her H / Lonely / Gift / Want desires and player sight target so she doesn't re-roll
+        /// `SearchH` or `SearchPlayerToTalk` on the very next tick, returning her to peaceful island ecology.
+        /// </summary>
+        internal static void ApplyPoliteAutoRejectionState(AgentActor other)
+        {
+            if (other == null)
+                return;
+            try
+            {
+                other.ClearDesire(Desire.Type.H);
+                other.ClearDesire(Desire.Type.Lonely);
+                other.ClearDesire(Desire.Type.Gift);
+                other.ClearDesire(Desire.Type.Want);
+
+                PlayerActor player = IsMapReady() ? Map.Instance.Player : null;
+                if (other.TargetInSightActor != null && (player == null || other.TargetInSightActor == player))
+                    other.TargetInSightActor = null;
+                if (other.CommandPartner != null && (player == null || other.CommandPartner == player))
+                    other.CommandPartner = null;
+
+                other.MotivationInEncounter = 0f;
+                other.StopPlayerPatrol();
+
+                if (other.AgentData != null)
+                {
+                    other.AgentData.LockTalk = true;
+                    other.AgentData.TalkElapsedTime = 0f;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        internal static bool ShouldBlockOtherGirlInterruption(AgentActor candidate, Desire.ActionType incomingMode)
+        {
+            if (!IsPlayerIntrusiveActionType(incomingMode))
+                return false;
+            if (!IsCourtesyProtectedNonActiveGirl(candidate))
+                return false;
+
+            ApplyPoliteAutoRejectionState(candidate);
+            return true;
         }
 
         internal static string GetActiveLeaseSummary(int actorKey)
@@ -260,6 +372,7 @@ namespace DearLink.AI
                 activeControlledActorKey = -1;
                 hasLastPlayerPos = false;
                 lastSimDay = -1;
+                unansweredProactiveCount = 0;
                 return;
             }
 
@@ -283,7 +396,7 @@ namespace DearLink.AI
                 nextPerceptionPushUnscaled = Time.unscaledTime + PerceptionSyncIntervalUnscaled;
                 int activeKey;
                 AgentActor activeGirl = GetActiveControlledGirl(out activeKey);
-                string snap = BuildWorldSnapshotJson(activeGirl, true);
+                string snap = BuildWorldSnapshotJson(activeGirl, true, string.Empty);
                 if (!string.IsNullOrEmpty(snap))
                     BridgeClient.PushPerceptionAsync(snap, ApplyDownwardCommands);
             }
@@ -295,7 +408,7 @@ namespace DearLink.AI
                 return;
             if (Time.unscaledTime < lastCourtesySweepUnscaled)
                 return;
-            lastCourtesySweepUnscaled = Time.unscaledTime + 1.5f;
+            lastCourtesySweepUnscaled = Time.unscaledTime + 1.0f;
 
             PlayerActor player = Map.Instance.Player;
             int activeKey;
@@ -303,23 +416,25 @@ namespace DearLink.AI
             if (player == null || activeGirl == null)
                 return;
 
-            bool protectZone = player.CommCompanion != null || Vector3.Distance(player.Position, activeGirl.Position) <= 14f;
-            if (!protectZone)
-                return;
-
             foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
             {
                 AgentActor other = kv.Value;
-                if (other == null || other == activeGirl || player.CommCompanion == other)
+                if (other == null || other == activeGirl || player.CommCompanion == other || player.Partner == other)
                     continue;
 
-                // If another girl already entered SearchPlayerToTalk / ChaseToTalk / Encounter (e.g. from max_talk_motivation.cs),
-                // gently redirect her back to Normal ecological life without disturbing eat/sleep/bath!
-                Desire.ActionType mode = other.Mode;
-                if (mode == Desire.ActionType.SearchPlayerToTalk || mode == Desire.ActionType.ChaseToTalk || mode == Desire.ActionType.Encounter || mode == Desire.ActionType.Ovation)
+                // Clear any lingering player lock-on sight target before native UpdateEncounter / courtship fires!
+                if (other.TargetInSightActor == player)
+                {
+                    ApplyPoliteAutoRejectionState(other);
+                }
+
+                // If another girl already entered ANY courtship / H / invitation / talk / pestering mode,
+                // treat as politely declined and return her to peaceful Normal island life!
+                if (IsPlayerIntrusiveActionType(other.Mode))
                 {
                     try
                     {
+                        ApplyPoliteAutoRejectionState(other);
                         other.ChangeBehavior(Desire.ActionType.Normal);
                     }
                     catch
@@ -328,14 +443,15 @@ namespace DearLink.AI
                     continue;
                 }
 
-                // If player is actively conversing with activeGirl and another idle girl crowds within 2.5m, gently nudge her to give space
-                if (player.CommCompanion == activeGirl
+                // If player is actively conversing or paired with activeGirl and an idle girl crowds within 2.8m, nudge her to give space
+                if ((player.CommCompanion == activeGirl || player.Partner == activeGirl)
                     && other.StateType != State.Type.Sleep && other.StateType != State.Type.Bath && other.StateType != State.Type.Cook
                     && other.CurrentPoint == null
-                    && Vector3.Distance(other.Position, player.Position) < 2.5f)
+                    && Vector3.Distance(other.Position, player.Position) < 2.8f)
                 {
                     try
                     {
+                        ApplyPoliteAutoRejectionState(other);
                         other.ChangeBehavior(Desire.ActionType.SearchBreak);
                     }
                     catch
@@ -343,6 +459,22 @@ namespace DearLink.AI
                     }
                 }
             }
+        }
+
+        private static float ComputeAdaptiveProactiveCooldown()
+        {
+            if (unansweredProactiveCount <= 0)
+                return 52f;
+            if (unansweredProactiveCount == 1)
+                return 145f;
+            return 310f;
+        }
+
+        private static void FireTrackedProactive(AgentActor girl, int girlKey, string triggerKind, string promptHint)
+        {
+            lastProactiveFiredUnscaled = Time.unscaledTime;
+            unansweredProactiveCount = Mathf.Min(4, unansweredProactiveCount + 1);
+            NativeDialogueUI.TriggerProactiveMessage(girl, girlKey, triggerKind, promptHint);
         }
 
         private static void CheckProactiveTimeAndProximityTriggers()
@@ -358,83 +490,100 @@ namespace DearLink.AI
             if (activeGirl == null || player == null)
                 return;
 
-            // Do not speak proactively if the girl is asleep, bathing, or player is talking to someone else
             State.Type st = activeGirl.StateType;
-            if (st == State.Type.Sleep || st == State.Type.Bath || st == State.Type.Collapse)
+            if (st == State.Type.Sleep || st == State.Type.Bath || st == State.Type.Collapse || st == State.Type.Toilet)
                 return;
             if (player.CommCompanion != null && player.CommCompanion != activeGirl)
                 return;
 
+            // Respect when Doctor is concentrating on fishing, building, menus, crafting, etc.!
+            if (IslandEventJournal.IsPlayerBusyWithFocusedTask(player))
+                return;
+
             float dist = Vector3.Distance(activeGirl.Position, player.Position);
-            if (dist > 6.5f)
+            if (dist > 8.0f)
                 wasOutsideCloseContact = true;
 
             float sinceChat = Time.unscaledTime - NativeDialogueUI.LastDialogueActivityUnscaled;
             float sinceProactive = Time.unscaledTime - lastProactiveFiredUnscaled;
-            if (sinceChat < 28f || sinceProactive < 38f)
-                return;
+            float adaptiveCooldown = ComputeAdaptiveProactiveCooldown();
 
-            // 1. Physical close-proximity contact greeting (`>6.5m -> <=2.7m` walking up to her!)
-            if (wasOutsideCloseContact && dist <= 2.7f && player.CommCompanion == null)
+            // 1. Physical close-proximity face-to-face contact (`>8m -> <=2.6m`):
+            // Prioritizes special witnessed / afterglow / just-finished-activity topics!
+            if (wasOutsideCloseContact && dist <= 2.6f && player.CommCompanion == null && sinceChat >= 24f && sinceProactive >= 35f)
             {
                 wasOutsideCloseContact = false;
-                lastProactiveFiredUnscaled = Time.unscaledTime;
                 if (DearLinkPlugin.AutoOpenOnContactEntry == null || DearLinkPlugin.AutoOpenOnContactEntry.Value)
                     NativeDialogueUI.OpenInputBar(activeGirl, activeKey);
-                NativeDialogueUI.TriggerProactiveMessage(
-                    activeGirl,
-                    activeKey,
-                    "close_contact",
-                    "博士刚刚走到你面前不到 2.5 米处与你近距离照面接触，请自然主动开口打招呼或开启话题");
+
+                SpecialTopicHook contactHook = IslandEventJournal.TryConsumeSpecialProactiveTopic(activeGirl.CharaName);
+                if (contactHook != null)
+                {
+                    FireTrackedProactive(activeGirl, activeKey, "special_" + contactHook.TriggerKind, contactHook.PromptHint);
+                }
+                else
+                {
+                    FireTrackedProactive(
+                        activeGirl,
+                        activeKey,
+                        "close_contact",
+                        "博士刚刚走到你面前不到 2.5 米处与你照面，请结合你们之前共同发生过的互动或她刚做完的事自然开口（不要每次只说天气或肚子饿）");
+                }
                 return;
             }
 
-            if (dist > 16f)
+            if (dist > 15f || sinceChat < 36f || sinceProactive < adaptiveCooldown)
                 return;
 
-            // 2. Sudden Rain / Storm reaction when within 16m
+            // 2. Native-inspired Special Event Dialogue Hook (witnessed Doctor with another girl,
+            //    Saya just finished cooking/bathing/waking, or recent intimate afterglow)!
+            SpecialTopicHook pendingSpecial = IslandEventJournal.TryConsumeSpecialProactiveTopic(activeGirl.CharaName);
+            if (pendingSpecial != null && dist <= 13f)
+            {
+                FireTrackedProactive(activeGirl, activeKey, "special_" + pendingSpecial.TriggerKind, pendingSpecial.PromptHint);
+                return;
+            }
+
+            // 3. Doctor just finished a visible activity nearby (`Fishing`, `Cook`, `Craft`, `Housing`, `Photo`)
+            if (dist <= 13f
+                && !string.IsNullOrEmpty(IslandEventJournal.LastCompletedPlayerAction)
+                && IslandEventJournal.LastCompletedPlayerActionUnscaled > lastCommentedPlayerActionUnscaled
+                && (Time.unscaledTime - IslandEventJournal.LastCompletedPlayerActionUnscaled) >= 2.0f
+                && (Time.unscaledTime - IslandEventJournal.LastCompletedPlayerActionUnscaled) <= 22f)
+            {
+                lastCommentedPlayerActionUnscaled = Time.unscaledTime;
+                FireTrackedProactive(
+                    activeGirl,
+                    activeKey,
+                    "observed_player_action",
+                    "你在近处看到博士刚刚结束了「" + IslandEventJournal.LastCompletedPlayerAction + "」，请自然搭话关心或提议接下来一起做点什么");
+                return;
+            }
+
+            // 4. Sudden Rain / Storm reaction when within 15m -> invite shelter together!
             if ((IslandEventJournal.LastWeatherChange == Weather.Rain || IslandEventJournal.LastWeatherChange == Weather.Storm)
                 && IslandEventJournal.LastWeatherChangeUnscaled > lastCommentedWeatherUnscaled
                 && (Time.unscaledTime - IslandEventJournal.LastWeatherChangeUnscaled) < 25f)
             {
                 lastCommentedWeatherUnscaled = Time.unscaledTime;
-                lastProactiveFiredUnscaled = Time.unscaledTime;
-                NativeDialogueUI.TriggerProactiveMessage(
+                FireTrackedProactive(
                     activeGirl,
                     activeKey,
                     "weather_change",
-                    "岛上刚刚突然变天下雨了，博士就在附近，请主动提醒或邀请避雨");
+                    "岛上刚刚突然变天下雨了，博士就在附近，请主动招呼博士一起去屋檐或室内坐下避雨（可搭配 action: invite_break）");
                 return;
             }
 
-            // 3. Doctor just finished a visible activity nearby (`Fishing`, `Cook`, `Craft`, `Housing`, `Photo`)
-            if (dist <= 14f
-                && !string.IsNullOrEmpty(IslandEventJournal.LastCompletedPlayerAction)
-                && IslandEventJournal.LastCompletedPlayerActionUnscaled > lastCommentedPlayerActionUnscaled
-                && (Time.unscaledTime - IslandEventJournal.LastCompletedPlayerActionUnscaled) >= 1.5f
-                && (Time.unscaledTime - IslandEventJournal.LastCompletedPlayerActionUnscaled) <= 20f)
-            {
-                lastCommentedPlayerActionUnscaled = Time.unscaledTime;
-                lastProactiveFiredUnscaled = Time.unscaledTime;
-                NativeDialogueUI.TriggerProactiveMessage(
-                    activeGirl,
-                    activeKey,
-                    "observed_player_action",
-                    "你在近处看到博士刚刚结束了「" + IslandEventJournal.LastCompletedPlayerAction + "」，请自然搭话关心两句");
-                return;
-            }
-
-            if (sinceChat < 55f || sinceProactive < 65f)
+            if (sinceChat < 80f || sinceProactive < Mathf.Max(95f, adaptiveCooldown))
                 return;
 
-            // 4. Real-world late-night care (23:30 ~ 04:30 local clock, max once every 50 min)
+            // 5. Real-world late-night care (23:30 ~ 04:30 local clock, max once every 50 min)
             DateTime realNow = DateTime.Now;
             bool isRealLateNight = (realNow.Hour == 23 && realNow.Minute >= 30) || realNow.Hour < 5;
             if (isRealLateNight && (Time.unscaledTime - lastRealLateNightCareUnscaled) >= 3000f)
             {
                 lastRealLateNightCareUnscaled = Time.unscaledTime;
-                lastProactiveFiredUnscaled = Time.unscaledTime;
-                NativeDialogueUI.TriggerProactiveMessage(
+                FireTrackedProactive(
                     activeGirl,
                     activeKey,
                     "real_late_night",
@@ -442,7 +591,10 @@ namespace DearLink.AI
                 return;
             }
 
-            // 5. In-game time-of-day / mealtime greetings (Morning / Noon / Dinner / Night)
+            // 6. In-game time-of-day / mealtime co-interaction invitations (max once per slot per day, only if Doctor hasn't been spammed)
+            if (unansweredProactiveCount >= 2)
+                return;
+
             try
             {
                 EnvironmentSimulator sim = Map.Instance.Simulator;
@@ -461,12 +613,11 @@ namespace DearLink.AI
                         if (slotKey != lastGameTimeSlotKey)
                         {
                             lastGameTimeSlotKey = slotKey;
-                            lastProactiveFiredUnscaled = Time.unscaledTime;
-                            string hint = slot == "morning" ? "现在是海岛清晨，主动向附近的博士道早安或聊聊今天打算做什么"
-                                : slot == "noon_meal" ? "到了海岛正午饭点时间，主动问问附近的博士饿不饿、要不要一起吃点东西"
-                                : slot == "evening_meal" ? "海岛到了傍晚晚饭时分，主动和附近的博士聊聊晚霞或晚饭"
-                                : "海岛夜深了，主动关心附近的博士要不要回屋休息";
-                            NativeDialogueUI.TriggerProactiveMessage(activeGirl, activeKey, "game_time_" + slot, hint);
+                            string hint = slot == "morning" ? "现在是海岛清晨，主动向附近的博士道早安，问问今天想一起去哪里转转"
+                                : slot == "noon_meal" ? "到了海岛正午时分，主动问附近的博士要不要一起去吃点东西（可搭配 action: invite_eat）"
+                                : slot == "evening_meal" ? "海岛到了傍晚时分，主动和附近的博士聊聊今天一起做过的事或约他一起吃晚饭"
+                                : "海岛夜深了，主动轻声问附近的博士要不要一起回屋休息（可搭配 action: invite_sleep）";
+                            FireTrackedProactive(activeGirl, activeKey, "game_time_" + slot, hint);
                         }
                     }
                 }
@@ -487,7 +638,13 @@ namespace DearLink.AI
             bool inCommWithGirl = player != null && player.CommCompanion == girl;
             if (!inCommWithGirl)
             {
-                TryExecuteIntent(girl, actorKey, intent);
+                bool ok = TryExecuteIntent(girl, actorKey, intent, true);
+                if (ok)
+                {
+                    string actDesc = IslandEventJournal.DescribeIntentChinese(intent);
+                    if (!string.IsNullOrEmpty(actDesc))
+                        MapUIContainer.AddNotify("「" + girl.CharaName + "」" + actDesc);
+                }
                 return;
             }
 
@@ -504,10 +661,18 @@ namespace DearLink.AI
                 Intent = intent,
                 SpeakerName = speakerName,
                 ReplyText = replyText,
-                ExecuteAtUnscaledTime = Time.unscaledTime + 0.95f
+                Stage = 0,
+                ExecuteAtUnscaledTime = Time.unscaledTime + 0.80f
             });
         }
 
+        /// <summary>
+        /// Two-stage post-communication handoff:
+        /// Stage 0 exits native communication (`EndCommunication`), which internally schedules a
+        /// `NextFrame` behavior tree transition to `Normal`/`PrevMode`.
+        /// Stage 1 waits `0.18s` for `EndCommunication` to settle, then executes our preemptive
+        /// `TryExecuteIntent` so the character reliably aborts her prior task and performs the agreed action!
+        /// </summary>
         private static void DrainPendingPostCommActions()
         {
             if (PendingCommActions.Count == 0)
@@ -519,23 +684,29 @@ namespace DearLink.AI
                 if (Time.unscaledTime < item.ExecuteAtUnscaledTime)
                     continue;
 
-                PendingCommActions.RemoveAt(i);
                 if (item.Girl == null || !IsMapReady() || IsHSceneActive())
+                {
+                    PendingCommActions.RemoveAt(i);
                     continue;
+                }
 
                 PlayerActor player = Map.Instance.Player;
-                bool exitedComm = false;
-                if (player != null && player.CommCompanion == item.Girl)
+                if (item.Stage == 0)
                 {
-                    ExitCommunicationCleanly(item.Girl);
-                    exitedComm = true;
+                    if (player != null && player.CommCompanion == item.Girl)
+                    {
+                        ExitCommunicationCleanly(item.Girl);
+                        item.Stage = 1;
+                        item.ExecuteAtUnscaledTime = Time.unscaledTime + 0.18f;
+                        if (!string.IsNullOrEmpty(item.ReplyText))
+                            NativeDialogueUI.ShowAmbientCaptionAfterCommExit(item.SpeakerName, item.ReplyText);
+                        continue;
+                    }
+                    item.Stage = 1;
                 }
 
-                bool ok = TryExecuteIntent(item.Girl, item.ActorKey, item.Intent);
-                if (exitedComm && !string.IsNullOrEmpty(item.ReplyText))
-                {
-                    NativeDialogueUI.ShowAmbientCaptionAfterCommExit(item.SpeakerName, item.ReplyText);
-                }
+                PendingCommActions.RemoveAt(i);
+                bool ok = TryExecuteIntent(item.Girl, item.ActorKey, item.Intent, true);
                 if (ok)
                 {
                     string actDesc = IslandEventJournal.DescribeIntentChinese(item.Intent);
@@ -579,7 +750,7 @@ namespace DearLink.AI
                     int day = sim.Now.DayOfYear;
                     if (lastSimDay >= 0 && day != lastSimDay)
                     {
-                        IslandEventJournal.RecordGlobalEvent("新的一天开始了");
+                        IslandEventJournal.RecordGlobalEvent("海岛迎来了新的一天", 0.30f, 15f);
                         EnqueueEvent("{\"type\":\"day_transition\"}");
                     }
                     lastSimDay = day;
@@ -609,7 +780,12 @@ namespace DearLink.AI
                 {
                     string deliveredItem = PendingScroungeItemByActor[key];
                     PendingScroungeItemByActor.Remove(key);
-                    IslandEventJournal.RecordActorEvent(actor, "心愿物品「" + deliveredItem + "」得到了满足", 5f);
+                    IslandEventJournal.RecordSharedPlayerEvent(
+                        actor.CharaName,
+                        "心愿物品「" + deliveredItem + "」得到了博士的满足",
+                        0.92f,
+                        160f,
+                        "witnessed_wish_gift_other");
                     if (Vector3.Distance(actor.Position, Map.Instance.Player.Position) <= SensoryRadiusMeters + 5f)
                     {
                         EnqueueEvent("{"
@@ -643,7 +819,7 @@ namespace DearLink.AI
                         continue;
                     PairEncounterCooldown[pairId] = Time.unscaledTime;
 
-                    IslandEventJournal.RecordActorEvent(a, "在岛上与「" + b.CharaName + "」偶遇闲聊了几句", 60f);
+                    IslandEventJournal.RecordNpcPairEvent(a, b, "在岛上偶遇闲聊了几句", 60f);
                     EnqueueEvent("{"
                         + "\"type\":\"girl_encounter\","
                         + "\"persona_a\":\"npc_" + BridgeClient.JsonEscape(a.CharaName) + "\","
@@ -678,7 +854,6 @@ namespace DearLink.AI
                 return commGirl;
             }
 
-            // Prefer the active controlled girl if she is within 12m!
             int focusKey;
             AgentActor focusGirl = GetActiveControlledGirl(out focusKey);
             if (focusGirl != null && Vector3.Distance(focusGirl.Position, player.Position) <= 8f)
@@ -731,7 +906,7 @@ namespace DearLink.AI
             if (IsMapReady() && slotKey >= 0)
                 Map.Instance.AgentTable.TryGetValue(slotKey, out matchingAgent);
 
-            StringBuilder sb = new StringBuilder(2304);
+            StringBuilder sb = new StringBuilder(2816);
             sb.Append("{");
             if (autoChatFlag)
                 sb.Append("\"auto_chat\":true,");
@@ -749,12 +924,12 @@ namespace DearLink.AI
               .Append("},");
             if (sceneMode == "hscene")
                 sb.Append("\"h_context\":\"").Append(BridgeClient.JsonEscape(HSceneLinkage.BuildHStateContextDescription())).Append("\",");
-            sb.Append("\"perception\":").Append(BuildWorldSnapshotJson(matchingAgent, false));
+            sb.Append("\"perception\":").Append(BuildWorldSnapshotJson(matchingAgent, false, message ?? string.Empty));
             sb.Append("}");
             return sb.ToString();
         }
 
-        internal static string BuildWorldSnapshotJson(AgentActor focusGirl, bool drainEvents)
+        internal static string BuildWorldSnapshotJson(AgentActor focusGirl, bool drainEvents, string chatQueryHint = "")
         {
             if (!IsMapReady())
                 return "{}";
@@ -762,12 +937,13 @@ namespace DearLink.AI
             PlayerActor player = Map.Instance.Player;
             Vector3 refPos = focusGirl != null ? focusGirl.Position : player.Position;
             string focusName = focusGirl != null ? focusGirl.CharaName : string.Empty;
+            bool forChat = !drainEvents;
 
             string weatherDesc = DescribeEnvironment();
-            string selfFeeling = focusGirl != null ? DescribeBodyFeeling(focusGirl) : "状态平稳";
+            string selfFeeling = focusGirl != null ? DescribeBodyFeeling(focusGirl, forChat) : "状态平稳";
             bool allowModelSwitch = DearLinkPlugin.AllowModelSwitchFocusEntry != null && DearLinkPlugin.AllowModelSwitchFocusEntry.Value;
 
-            StringBuilder sb = new StringBuilder(2560);
+            StringBuilder sb = new StringBuilder(3072);
             sb.Append("{");
             sb.Append("\"weather_desc\":\"").Append(BridgeClient.JsonEscape(weatherDesc)).Append("\",");
             sb.Append("\"real_local_time\":\"").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm")).Append("\",");
@@ -779,11 +955,11 @@ namespace DearLink.AI
 
             if (focusGirl != null)
             {
-                sb.Append("\"self_state\":").Append(BuildDetailedSelfStateJson(focusGirl)).Append(",");
+                sb.Append("\"self_state\":").Append(BuildDetailedSelfStateJson(focusGirl, forChat)).Append(",");
                 sb.Append("\"nearby_facilities\":").Append(BuildNearbyFacilitiesJson(focusGirl.Position)).Append(",");
             }
 
-            List<string> timeline = IslandEventJournal.GetWitnessedTimelineForGirl(focusName, 14);
+            List<string> timeline = IslandEventJournal.GetWitnessedTimelineForGirl(focusName, 14, chatQueryHint);
             sb.Append("\"session_events\":[");
             for (int i = 0; i < timeline.Count; i++)
             {
@@ -791,6 +967,7 @@ namespace DearLink.AI
                 sb.Append("\"").Append(BridgeClient.JsonEscape(timeline[i])).Append("\"");
             }
             sb.Append("],");
+            sb.Append("\"structured_events\":").Append(IslandEventJournal.BuildStructuredEventsJsonForGirl(focusName, 16)).Append(",");
 
             sb.Append("\"nearby_girls\":[");
             bool first = true;
@@ -801,7 +978,7 @@ namespace DearLink.AI
                     continue;
                 float distToObserver = Vector3.Distance(refPos, other.Position);
                 float distToPlayer = Vector3.Distance(player.Position, other.Position);
-                if (distToObserver > SensoryRadiusMeters && (!allowModelSwitch || distToPlayer > 22f))
+                if (distToObserver > SensoryRadiusMeters && (!allowModelSwitch || distToPlayer > 24f))
                     continue;
                 if (!first) sb.Append(",");
                 first = false;
@@ -848,7 +1025,7 @@ namespace DearLink.AI
 
             string zone = dist < 2.5f ? "贴身接触距离（近在咫尺）"
                 : dist < 6.5f ? "就在身旁几步之内"
-                : dist <= 20f ? "视线可及的不远处"
+                : dist <= 22f ? "视线可及的不远处"
                 : "距离较远（视线之外）";
 
             string orient = "站立或自由活动";
@@ -857,7 +1034,7 @@ namespace DearLink.AI
                 orient = "正与你面对面近距离交谈";
             else if (isPaired)
                 orient = "正与你并肩同行";
-            else if (dist <= 20f)
+            else if (dist <= 22f)
             {
                 if (recentPlayerMoveDelta.sqrMagnitude > 0.02f)
                 {
@@ -872,24 +1049,22 @@ namespace DearLink.AI
                 }
             }
 
-            string liveAct = dist <= 22f
+            string liveAct = dist <= 24f
                 ? IslandEventJournal.DescribeLivePlayerActivity(player)
                 : "距离超过视线范围，暂时看不清博士在做什么";
+            bool busy = IslandEventJournal.IsPlayerBusyWithFocusedTask(player);
 
-            StringBuilder sb = new StringBuilder(256);
+            StringBuilder sb = new StringBuilder(280);
             sb.Append("{")
               .Append("\"distance_m\":").Append(distStr).Append(",")
               .Append("\"zone\":\"").Append(BridgeClient.JsonEscape(zone)).Append("\",")
               .Append("\"relative_orientation\":\"").Append(BridgeClient.JsonEscape(orient)).Append("\",")
+              .Append("\"is_busy_focused\":").Append(busy ? "true" : "false").Append(",")
               .Append("\"current_activity\":\"").Append(BridgeClient.JsonEscape(liveAct)).Append("\"")
               .Append("}");
             return sb.ToString();
         }
 
-        /// <summary>
-        /// Single-Controlled-Character Autonomous Agency: only evaluates the currently active controlled
-        /// character (while all other 7 girls stay in lightweight Soft Courtesy + native ecology mode).
-        /// </summary>
         private static string CollectAutonomousCandidateJson()
         {
             if (DearLinkPlugin.AutonomousBehaviorEntry != null && !DearLinkPlugin.AutonomousBehaviorEntry.Value)
@@ -899,9 +1074,11 @@ namespace DearLink.AI
             if (Time.unscaledTime < nextAutonomousEvalUnscaled)
                 return null;
 
-            int minInterval = DearLinkPlugin.AutonomousIntervalSecondsEntry != null
+            int baseInterval = DearLinkPlugin.AutonomousIntervalSecondsEntry != null
                 ? Mathf.Clamp(DearLinkPlugin.AutonomousIntervalSecondsEntry.Value, 20, 180)
-                : 42;
+                : 45;
+            // Apply mild anti-annoyance pacing stretch if Doctor hasn't engaged with recent proactive messages
+            int effectiveInterval = unansweredProactiveCount >= 2 ? Mathf.Max(baseInterval, 85) : baseInterval;
 
             int key;
             AgentActor actor = GetActiveControlledGirl(out key);
@@ -914,22 +1091,23 @@ namespace DearLink.AI
             if (!canAct && !allowSwitch)
                 return null;
 
-            nextAutonomousEvalUnscaled = Time.unscaledTime + minInterval;
+            nextAutonomousEvalUnscaled = Time.unscaledTime + effectiveInterval;
 
             ChaControl cha = actor.ChaControl;
             string dataId = (cha != null && cha.chaFile != null) ? (cha.chaFile.dataID ?? string.Empty) : string.Empty;
             int personality = (cha != null && cha.fileParam != null) ? cha.fileParam.personality : 0;
-            List<string> witnessed = IslandEventJournal.GetWitnessedTimelineForGirl(actor.CharaName, 10);
+            List<string> witnessed = IslandEventJournal.GetWitnessedTimelineForGirl(actor.CharaName, 10, string.Empty);
 
-            StringBuilder sb = new StringBuilder(1280);
+            StringBuilder sb = new StringBuilder(1400);
             sb.Append("{")
               .Append("\"actor_key\":").Append(key).Append(",")
               .Append("\"can_act_now\":").Append(canAct ? "true" : "false").Append(",")
+              .Append("\"unanswered_proactive_count\":").Append(unansweredProactiveCount).Append(",")
               .Append("\"fullname\":\"").Append(BridgeClient.JsonEscape(actor.CharaName)).Append("\",")
               .Append("\"data_id\":\"").Append(BridgeClient.JsonEscape(dataId)).Append("\",")
               .Append("\"personality\":").Append(personality).Append(",")
-              .Append("\"self_feeling\":\"").Append(BridgeClient.JsonEscape(DescribeBodyFeeling(actor))).Append("\",")
-              .Append("\"self_state\":").Append(BuildDetailedSelfStateJson(actor)).Append(",")
+              .Append("\"self_feeling\":\"").Append(BridgeClient.JsonEscape(DescribeBodyFeeling(actor, false))).Append("\",")
+              .Append("\"self_state\":").Append(BuildDetailedSelfStateJson(actor, false)).Append(",")
               .Append("\"player_state\":").Append(BuildPlayerContextJson(actor, player)).Append(",")
               .Append("\"nearby_facilities\":").Append(BuildNearbyFacilitiesJson(actor.Position)).Append(",")
               .Append("\"session_events\":[");
@@ -957,7 +1135,7 @@ namespace DearLink.AI
                 || st == State.Type.Cold || st == State.Type.Hurt)
                 return false;
 
-            if (actor.IsEvent || actor.IsAdvEvent)
+            if (actor.CurrentPoint != null || actor.IsEvent || actor.IsAdvEvent)
                 return false;
 
             if ((player != null && player.Partner == actor) || actor.Mode == Desire.ActionType.Date)
@@ -966,12 +1144,21 @@ namespace DearLink.AI
             return true;
         }
 
-        private static string BuildDetailedSelfStateJson(AgentActor girl)
+        /// <summary>
+        /// Builds `self_state` JSON:
+        /// - When `forChat == true`: suppresses noisy raw 0-100 physiological integers (`hunger: 38`) unless
+        ///   a stat genuinely crossed its calibrated native action threshold AND is not on sensory-adaptation
+        ///   cooldown! Instead exposes qualitative `body_summary`, relationship, and spatial state so the LLM
+        ///   never fixates on mentioning hunger every single turn!
+        /// - When `forChat == false` (autonomous background evaluation): exposes calibrated raw stats
+        ///   (remapped above 60 if already on recent hunger/tiredness cooldown so she doesn't loop solo eating).
+        /// </summary>
+        private static string BuildDetailedSelfStateJson(AgentActor girl, bool forChat)
         {
             if (girl == null)
                 return "{}";
 
-            int hunger = 60, stamina = 60, mood = 60, temp = 50, motivation = 60, immoral = 0;
+            float hungerF = 65f, staminaF = 65f, moodF = 65f, tempF = 50f, motivationF = 65f, immoralF = 0f;
             bool isSick = false;
             if (girl.AgentData != null)
             {
@@ -979,13 +1166,12 @@ namespace DearLink.AI
                 Dictionary<int, float> stats = girl.AgentData.StatsTable;
                 if (stats != null)
                 {
-                    float v;
-                    if (stats.TryGetValue((int)StatusType.Hunger, out v)) hunger = Mathf.RoundToInt(v);
-                    if (stats.TryGetValue((int)StatusType.Physical, out v)) stamina = Mathf.RoundToInt(v);
-                    if (stats.TryGetValue((int)StatusType.Mood, out v)) mood = Mathf.RoundToInt(v);
-                    if (stats.TryGetValue((int)StatusType.Temperature, out v)) temp = Mathf.RoundToInt(v);
-                    if (stats.TryGetValue((int)StatusType.Motivation, out v)) motivation = Mathf.RoundToInt(v);
-                    if (stats.TryGetValue((int)StatusType.Immoral, out v)) immoral = Mathf.RoundToInt(v);
+                    stats.TryGetValue((int)StatusType.Hunger, out hungerF);
+                    stats.TryGetValue((int)StatusType.Physical, out staminaF);
+                    stats.TryGetValue((int)StatusType.Mood, out moodF);
+                    stats.TryGetValue((int)StatusType.Temperature, out tempF);
+                    stats.TryGetValue((int)StatusType.Motivation, out motivationF);
+                    stats.TryGetValue((int)StatusType.Immoral, out immoralF);
                 }
             }
 
@@ -1030,27 +1216,46 @@ namespace DearLink.AI
             }
 
             string phaseDesc = phase >= 3 ? "心意相通的恋人挚爱" : phase == 2 ? "十分信赖亲近" : phase == 1 ? "逐渐熟悉有好感" : "初识相处阶段";
+            float now = Time.unscaledTime;
+            bool hungerOnCooldown = (now - lastHungerMentionUnscaled) < FeelingRepeatCooldownSeconds;
+            bool tiredOnCooldown = (now - lastTiredMentionUnscaled) < FeelingRepeatCooldownSeconds;
+            bool dirtyOnCooldown = (now - lastDirtyMentionUnscaled) < FeelingRepeatCooldownSeconds;
 
             StringBuilder sb = new StringBuilder(512);
-            sb.Append("{")
-              .Append("\"hunger\":").Append(hunger).Append(",")
-              .Append("\"stamina\":").Append(stamina).Append(",")
-              .Append("\"mood\":").Append(mood).Append(",")
-              .Append("\"temperature\":").Append(temp).Append(",")
-              .Append("\"motivation\":").Append(motivation).Append(",")
-              .Append("\"immoral\":").Append(immoral).Append(",")
-              .Append("\"dirty\":").Append(dirty).Append(",")
-              .Append("\"tiredness\":").Append(tiredness).Append(",")
-              .Append("\"is_sick\":").Append(isSick ? "true" : "false").Append(",")
-              .Append("\"phase\":").Append(phase).Append(",")
+            sb.Append("{");
+            if (forChat)
+            {
+                // Qualitative, non-obsessive summary for conversational turns:
+                sb.Append("\"body_condition\":\"").Append(BridgeClient.JsonEscape(DescribeBodyFeeling(girl, true))).Append("\",");
+                if (isSick)
+                    sb.Append("\"is_sick\":true,");
+            }
+            else
+            {
+                // Calibrated values for autonomous decision prompt (Spark v3.0 checks `hunger < 45` in old prompt,
+                // so we normalize normal-range `> 18` to comfortable `72` so even an un-upgraded Spark v3.0
+                // ONLY triggers autonomous eating when native calibrated hunger is genuinely `<= 18`!):
+                int calibratedHunger = (hungerF <= 18f && !hungerOnCooldown) ? Mathf.RoundToInt(hungerF) : Mathf.Max(72, Mathf.RoundToInt(hungerF));
+                int calibratedStamina = (staminaF <= 18f && !tiredOnCooldown) ? Mathf.RoundToInt(staminaF) : Mathf.Max(70, Mathf.RoundToInt(staminaF));
+                int calibratedDirty = (dirty >= 80 && !dirtyOnCooldown) ? dirty : Mathf.Min(30, dirty);
+                int calibratedTired = (tiredness >= 82 && !tiredOnCooldown) ? tiredness : Mathf.Min(30, tiredness);
+
+                sb.Append("\"hunger\":").Append(calibratedHunger).Append(",")
+                  .Append("\"stamina\":").Append(calibratedStamina).Append(",")
+                  .Append("\"mood\":").Append(Mathf.RoundToInt(moodF)).Append(",")
+                  .Append("\"temperature\":").Append(Mathf.RoundToInt(tempF)).Append(",")
+                  .Append("\"dirty\":").Append(calibratedDirty).Append(",")
+                  .Append("\"tiredness\":").Append(calibratedTired).Append(",")
+                  .Append("\"is_sick\":").Append(isSick ? "true" : "false").Append(",");
+            }
+
+            sb.Append("\"phase\":").Append(phase).Append(",")
               .Append("\"relationship_stage\":\"").Append(phaseDesc).Append("\",")
               .Append("\"favor\":").Append(favor).Append(",")
               .Append("\"reliability\":").Append(reliability).Append(",")
               .Append("\"pheromone\":").Append(pheromone).Append(",")
-              .Append("\"reason\":").Append(reason).Append(",")
               .Append("\"instinct\":").Append(instinct).Append(",")
               .Append("\"sociability\":").Append(sociability).Append(",")
-              .Append("\"wariness\":").Append(wariness).Append(",")
               .Append("\"is_paired_with_player\":").Append(isPaired ? "true" : "false").Append(",")
               .Append("\"distance_to_player_m\":").Append(distPlayer).Append(",")
               .Append("\"current_activity\":\"").Append(BridgeClient.JsonEscape(DescribeActivity(girl))).Append("\"");
@@ -1104,6 +1309,42 @@ namespace DearLink.AI
             return sb.ToString();
         }
 
+        private static bool HasNearbyFacilityForEvent(Vector3 origin, AIProject.EventType mask)
+        {
+            try
+            {
+                PointManager pm = Map.Instance.PointAgent;
+                if (pm == null)
+                    return false;
+                if (pm.ActionPoints != null)
+                {
+                    for (int i = 0; i < pm.ActionPoints.Length; i++)
+                    {
+                        ActionPoint pt = pm.ActionPoints[i];
+                        if (pt != null && pt.gameObject.activeInHierarchy
+                            && Vector3.Distance(origin, pt.Position) <= FacilityScanRadiusMeters
+                            && ((pt.AgentEventType | pt.AgentDateEventType) & mask) != 0)
+                            return true;
+                    }
+                }
+                if (pm.AppendActionPoints != null)
+                {
+                    for (int i = 0; i < pm.AppendActionPoints.Count; i++)
+                    {
+                        ActionPoint pt = pm.AppendActionPoints[i];
+                        if (pt != null && pt.gameObject.activeInHierarchy
+                            && Vector3.Distance(origin, pt.Position) <= FacilityScanRadiusMeters
+                            && ((pt.AgentEventType | pt.AgentDateEventType) & mask) != 0)
+                            return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
         private static void ScanActionPointArray(ActionPoint[] arr, Vector3 origin, Dictionary<string, int> map)
         {
             if (arr == null) return;
@@ -1138,18 +1379,192 @@ namespace DearLink.AI
                 map[key] = dist;
         }
 
-        internal static bool TryExecuteIntent(AgentActor girl, int actorKey, string intent)
+        /// <summary>
+        /// Co-Interaction Game Design Upgrade:
+        /// When autonomous AI decides to eat or rest while Doctor is close (`<= 16m`), idle (`!busy`),
+        /// and hasn't ignored recent approaches, prefer inviting Doctor to eat/rest TOGETHER rather than
+        /// walking off alone! Conversely, if `invite_*` was requested when Doctor is too far (`> 24m`),
+        /// downgrade cleanly to solo `search_*` so she doesn't stall.
+        /// </summary>
+        private static string CoalesceCoInteractionIntent(AgentActor girl, PlayerActor player, string intent, bool isExplicitDialogueIntent)
+        {
+            if (girl == null || player == null)
+                return intent;
+
+            float dist = Vector3.Distance(girl.Position, player.Position);
+            bool playerBusy = IslandEventJournal.IsPlayerBusyWithFocusedTask(player);
+
+            if (!isExplicitDialogueIntent && dist <= 16f && !playerBusy && unansweredProactiveCount == 0)
+            {
+                if (intent == "search_eat" && HasNearbyFacilityForEvent(girl.Position, AIProject.EventType.Eat))
+                    return "invite_eat";
+                if (intent == "search_break" && HasNearbyFacilityForEvent(girl.Position, AIProject.EventType.Break))
+                    return "invite_break";
+            }
+
+            if (dist > 24f)
+            {
+                if (intent == "invite_eat") return "search_eat";
+                if (intent == "invite_break") return "search_break";
+                if (intent == "invite_sleep") return "search_sleep";
+            }
+            return intent;
+        }
+
+        /// <summary>
+        /// True Preemptive Action Executor:
+        /// In vanilla `Assembly-CSharp.dll`, `AgentActor.ChangeBehavior(nonNormal)` jumps directly to
+        /// `BehaviorResources.ChangeMode(type)` WITHOUT clearing `BookingActionPoint`, `CurrentPoint`,
+        /// `TargetInSightActionPoint`, `TargetInSightActor`, `EventKey`, `PoseID`, `ActionID`, `_schedule`,
+        /// ongoing patrol coroutines, or competing high `DesireTable` entries!
+        /// Performing the full cleanup + desire preemption here guarantees that dialogue/AI decisions
+        /// cleanly abort ANY scheduled or in-flight behavior without NavMesh errors!
+        /// </summary>
+        private static void PreemptCurrentActivityForNewIntent(AgentActor girl, Desire.Type primaryDesire)
+        {
+            // 1. Release active occupied furniture / action point slot
+            ReleaseCurrentActionSlotIfAny(girl);
+
+            // 2. Release booked destination action point (`BookingActionPoint`) so BehaviorTree won't snap back!
+            try
+            {
+                ActionPoint booked = girl.BookingActionPoint;
+                if (booked != null)
+                {
+                    booked.RemoveBooking(girl);
+                    girl.BookingActionPoint = null;
+                }
+            }
+            catch
+            {
+            }
+
+            // 3. Stop & abort ALL ongoing patrol / navigation coroutines
+            try { girl.AbortPatrol(); } catch { }
+            try { girl.AbortActionPatrol(); } catch { }
+            try { girl.StopDateActionPatrol(); } catch { }
+            try { girl.StopLocationPatrol(); } catch { }
+            try { girl.StopActorPatrol(); } catch { }
+            try { girl.StopPlayerPatrol(); } catch { }
+            try { girl.StopAnimalPatrol(); } catch { }
+
+            // 4. Replicate `ChangeBehavior(Normal)` internal state cleanup (`IL_0089..00E5`)
+            try
+            {
+                girl.PoseID = -1;
+                girl.ActionID = -1;
+                girl.StateType = State.Type.Normal;
+                girl.EventKey = (AIProject.EventType)0;
+                girl.TargetInSightActionPoint = null;
+                girl.TargetInSightActor = null;
+                girl.CommandPartner = null;
+                girl.ResetActionFlag();
+
+                if (ActorScheduleField != null)
+                {
+                    object sched = ActorScheduleField.GetValue(girl);
+                    if (sched != null)
+                    {
+                        FieldInfo enFld = AccessTools.Field(sched.GetType(), "enabled");
+                        if (enFld != null && (bool)enFld.GetValue(sched))
+                        {
+                            enFld.SetValue(sched, false);
+                            ActorScheduleField.SetValue(girl, sched);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // 5. Unlock talk cooldown & clear animal/walk paths safely on NavMesh
+            try
+            {
+                if (girl.AgentData != null && girl.AgentData.LockTalk)
+                {
+                    girl.AgentData.LockTalk = false;
+                    girl.AgentData.TalkElapsedTime = 0f;
+                }
+                girl.ClearAnimalRoutePoints();
+
+                NavMeshAgent nav = girl.NavMeshAgent;
+                if (nav != null && nav.enabled && nav.isOnNavMesh)
+                {
+                    girl.ClearWalkPath();
+                    nav.ResetPath();
+                    nav.isStopped = false;
+                }
+            }
+            catch
+            {
+            }
+
+            // 6. Damp competing high desires in `DesireTable` so an old `98f` desire doesn't immediately override!
+            try
+            {
+                if (girl.AgentData != null && girl.AgentData.DesireTable != null)
+                {
+                    int keepKey = primaryDesire != Desire.Type.None ? Desire.GetDesireKey(primaryDesire) : -1;
+                    List<int> keys = new List<int>(girl.AgentData.DesireTable.Keys);
+                    for (int i = 0; i < keys.Count; i++)
+                    {
+                        int k = keys[i];
+                        if (k == keepKey)
+                            continue;
+                        float curVal;
+                        if (girl.AgentData.DesireTable.TryGetValue(k, out curVal) && curVal > 28f)
+                            girl.SetDesire(k, 25f);
+                    }
+                }
+
+                if (primaryDesire != Desire.Type.None)
+                {
+                    int boostKey = Desire.GetDesireKey(primaryDesire);
+                    if (boostKey >= 0)
+                        girl.SetDesire(boostKey, 100f);
+                    girl.RuntimeDesire = primaryDesire;
+                    if (ScheduledDesireSetter != null)
+                        ScheduledDesireSetter.Invoke(girl, new object[] { primaryDesire });
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void SafeActivateAgentNavigation(AgentActor girl)
+        {
+            try
+            {
+                girl.ActivateNavMeshAgent();
+                NavMeshAgent nav = girl.NavMeshAgent;
+                if (nav != null && nav.enabled && nav.isOnNavMesh)
+                {
+                    girl.ActivateTransfer(true);
+                }
+                girl.EnableBehavior();
+            }
+            catch
+            {
+            }
+        }
+
+        internal static bool TryExecuteIntent(AgentActor girl, int actorKey, string intent, bool isExplicitDialogueIntent = false)
         {
             if (girl == null || string.IsNullOrEmpty(intent) || intent == "none")
                 return false;
 
-            if (DearLinkPlugin.AutonomousBehaviorEntry != null && !DearLinkPlugin.AutonomousBehaviorEntry.Value)
+            // Explicit player/dialogue agreements should still work even if background autonomous roam is toggled off;
+            // only gate background autonomous actions on `AutonomousBehaviorEntry`!
+            if (!isExplicitDialogueIntent && DearLinkPlugin.AutonomousBehaviorEntry != null && !DearLinkPlugin.AutonomousBehaviorEntry.Value)
                 return false;
 
             if (IsHSceneActive() || !IsMapReady())
                 return false;
 
             PlayerActor player = Map.Instance.Player;
+            intent = CoalesceCoInteractionIntent(girl, player, intent, isExplicitDialogueIntent);
 
             if (intent == "stop_follow" || intent == "release_to_native")
             {
@@ -1170,23 +1585,15 @@ namespace DearLink.AI
                 }
             }
 
-            if (ViolatesPhysiologicalRedline(girl, intent))
+            if (ViolatesPhysiologicalRedline(girl, intent, isExplicitDialogueIntent))
                 return false;
 
             if (intent == "follow_player" || intent == "date_pair_walk")
             {
                 try
                 {
-                    ReleaseCurrentActionSlotIfAny(girl);
-                    if (girl.AgentData != null && girl.AgentData.LockTalk)
-                    {
-                        girl.AgentData.LockTalk = false;
-                        girl.AgentData.TalkElapsedTime = 0f;
-                    }
-                    girl.ClearAnimalRoutePoints();
-                    girl.ClearWalkPath();
-                    girl.ActivateNavMeshAgent();
-                    girl.EnableBehavior();
+                    PreemptCurrentActivityForNewIntent(girl, Desire.Type.None);
+                    SafeActivateAgentNavigation(girl);
                     bool isDate = intent == "date_pair_walk";
                     if (ActivatePairingMethod != null)
                         ActivatePairingMethod.Invoke(girl, new object[] { isDate ? 1 : 0, isDate });
@@ -1247,17 +1654,24 @@ namespace DearLink.AI
                     break;
                 case "gather_items":
                     targetMode = Desire.ActionType.SearchGather;
+                    desireBoost = Desire.Type.Hunt;
                     break;
                 case "invite_eat":
-                    targetMode = Desire.ActionType.InviteEat;
+                    targetMode = HasNearbyFacilityForEvent(girl.Position, AIProject.EventType.Eat)
+                        ? Desire.ActionType.InviteEat
+                        : Desire.ActionType.SearchEat;
                     desireBoost = Desire.Type.Eat;
                     break;
                 case "invite_break":
-                    targetMode = Desire.ActionType.InviteBreak;
+                    targetMode = HasNearbyFacilityForEvent(girl.Position, AIProject.EventType.Break)
+                        ? Desire.ActionType.InviteBreak
+                        : Desire.ActionType.SearchBreak;
                     desireBoost = Desire.Type.Break;
                     break;
                 case "invite_sleep":
-                    targetMode = Desire.ActionType.InviteSleep;
+                    targetMode = HasNearbyFacilityForEvent(girl.Position, AIProject.EventType.Sleep | AIProject.EventType.ShallowSleep)
+                        ? Desire.ActionType.InviteSleep
+                        : Desire.ActionType.SearchSleep;
                     desireBoost = Desire.Type.Sleep;
                     break;
                 default:
@@ -1275,34 +1689,16 @@ namespace DearLink.AI
                     }
                 }
 
-                ReleaseCurrentActionSlotIfAny(girl);
-
-                if (girl.AgentData != null && girl.AgentData.LockTalk)
-                {
-                    girl.AgentData.LockTalk = false;
-                    girl.AgentData.TalkElapsedTime = 0f;
-                }
-
-                girl.ClearAnimalRoutePoints();
-                girl.ClearWalkPath();
-
-                if (desireBoost != Desire.Type.None)
-                {
-                    int boostKey = Desire.GetDesireKey(desireBoost);
-                    if (boostKey >= 0)
-                        girl.SetDesire(boostKey, 95f);
-                }
-
                 Desire.Type mappedDesire;
-                if (Desire.ModeTable != null && Desire.ModeTable.TryGetValue(targetMode, out mappedDesire))
-                {
-                    int ndesireKey = Desire.GetDesireKey(mappedDesire);
-                    if (ndesireKey >= 0)
-                        girl.SetDesire(ndesireKey, desireBoost != Desire.Type.None ? 95f : 65f);
-                }
+                if (desireBoost == Desire.Type.None && Desire.ModeTable != null && Desire.ModeTable.TryGetValue(targetMode, out mappedDesire))
+                    desireBoost = mappedDesire;
 
-                girl.ActivateNavMeshAgent();
-                girl.EnableBehavior();
+                PreemptCurrentActivityForNewIntent(girl, desireBoost);
+                SafeActivateAgentNavigation(girl);
+
+                // Force BehaviorTree re-entry even if `girl.Mode` already equaled `targetMode`
+                if (girl.Mode == targetMode)
+                    girl.ChangeBehavior(Desire.ActionType.Normal);
                 girl.ChangeBehavior(targetMode);
 
                 ActiveLeases[actorKey] = new ActionLease
@@ -1365,13 +1761,14 @@ namespace DearLink.AI
                 return;
             if (Map.Instance.Player != null && Map.Instance.Player.CommCompanion == girl)
                 return;
+            if (girl.CurrentPoint != null)
+                return;
             State.Type st = girl.StateType;
             if (st == State.Type.Cook || st == State.Type.Bath || st == State.Type.Sleep || st == State.Type.Toilet)
                 return;
             try
             {
-                girl.ActivateNavMeshAgent();
-                girl.EnableBehavior();
+                SafeActivateAgentNavigation(girl);
                 girl.ChangeBehavior(Desire.ActionType.Normal);
             }
             catch
@@ -1393,7 +1790,9 @@ namespace DearLink.AI
             lastPlayerPos = pPos;
             hasLastPlayerPos = true;
 
-            List<int> expired = null;
+            List<int> succeeded = null;
+            List<int> stalledOrExpired = null;
+
             foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
             {
                 int key = kv.Key;
@@ -1407,8 +1806,8 @@ namespace DearLink.AI
                 {
                     if (ActiveLeases.ContainsKey(key))
                     {
-                        if (expired == null) expired = new List<int>();
-                        expired.Add(key);
+                        if (stalledOrExpired == null) stalledOrExpired = new List<int>();
+                        stalledOrExpired.Add(key);
                     }
                 }
                 LastPositions[key] = pos;
@@ -1416,19 +1815,30 @@ namespace DearLink.AI
                 ActionLease lease;
                 if (ActiveLeases.TryGetValue(key, out lease))
                 {
-                    if (actor.CurrentPoint != null || actor.StateType == State.Type.Cook || actor.StateType == State.Type.Bath || actor.StateType == State.Type.Sleep)
+                    float age = Time.unscaledTime - lease.StartedUnscaledTime;
+                    if (age < LeaseArrivalGraceSeconds)
+                        continue;
+
+                    // Once she arrives at her target furniture/action point (`CurrentPoint != null` or entered Cook/Bath/Sleep),
+                    // the navigation lease has SUCCEEDED — release lease WITHOUT resetting to Normal so she completes eating/resting!
+                    if (actor.CurrentPoint != null
+                        || actor.StateType == State.Type.Cook
+                        || actor.StateType == State.Type.Bath
+                        || actor.StateType == State.Type.Sleep
+                        || (player.Partner == actor))
                     {
-                        if (expired == null) expired = new List<int>();
-                        expired.Add(key);
+                        if (succeeded == null) succeeded = new List<int>();
+                        succeeded.Add(key);
                         continue;
                     }
 
                     if (Time.unscaledTime >= lease.ExpiresUnscaledTime)
                     {
-                        if (expired == null) expired = new List<int>();
-                        expired.Add(key);
+                        if (stalledOrExpired == null) stalledOrExpired = new List<int>();
+                        stalledOrExpired.Add(key);
                         continue;
                     }
+
                     if (Vector3.Distance(pos, lease.LastProgressPos) >= StallMinMoveMeters)
                     {
                         lease.LastProgressPos = pos;
@@ -1437,19 +1847,25 @@ namespace DearLink.AI
                     else if ((Time.time - lease.LastProgressScaledTime) >= StallWindowScaledSeconds
                              && player.CommCompanion != actor)
                     {
-                        if (expired == null) expired = new List<int>();
-                        expired.Add(key);
+                        if (stalledOrExpired == null) stalledOrExpired = new List<int>();
+                        stalledOrExpired.Add(key);
                     }
                 }
             }
 
-            if (expired != null)
+            if (succeeded != null)
             {
-                for (int i = 0; i < expired.Count; i++)
+                for (int i = 0; i < succeeded.Count; i++)
+                    ActiveLeases.Remove(succeeded[i]);
+            }
+
+            if (stalledOrExpired != null)
+            {
+                for (int i = 0; i < stalledOrExpired.Count; i++)
                 {
                     AgentActor actor;
-                    Map.Instance.AgentTable.TryGetValue(expired[i], out actor);
-                    ReleaseLease(expired[i], actor, true);
+                    Map.Instance.AgentTable.TryGetValue(stalledOrExpired[i], out actor);
+                    ReleaseLease(stalledOrExpired[i], actor, true);
                 }
             }
         }
@@ -1460,13 +1876,13 @@ namespace DearLink.AI
                 return;
 
             bool allowSwitch = DearLinkPlugin.AllowModelSwitchFocusEntry != null && DearLinkPlugin.AllowModelSwitchFocusEntry.Value;
+            PlayerActor player = Map.Instance.Player;
 
             for (int i = 0; i < cmds.Count; i++)
             {
                 DownwardCommand cmd = cmds[i];
 
-                // Optional Model-Driven Active Character Switch (honored ONLY when user enabled the switch!)
-                if (allowSwitch && !string.IsNullOrEmpty(cmd.SwitchFocusTo) && Map.Instance.Player.CommCompanion == null)
+                if (allowSwitch && !string.IsNullOrEmpty(cmd.SwitchFocusTo) && player.CommCompanion == null)
                 {
                     foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
                     {
@@ -1504,11 +1920,20 @@ namespace DearLink.AI
                 if (target == null)
                     continue;
 
-                if (Map.Instance.Player != null && Map.Instance.Player.CommCompanion == target)
+                if (player != null && player.CommCompanion == target)
                     continue;
 
-                if (!string.IsNullOrEmpty(cmd.SayText) && Vector3.Distance(target.Position, Map.Instance.Player.Position) <= SensoryRadiusMeters)
+                // Block unsolicited approach/speech from background director if player is busy or unanswered backoff is high
+                bool playerBusy = IslandEventJournal.IsPlayerBusyWithFocusedTask(player);
+                bool canSpeakAmbient = !string.IsNullOrEmpty(cmd.SayText)
+                    && !playerBusy
+                    && unansweredProactiveCount < 2
+                    && Vector3.Distance(target.Position, player.Position) <= SensoryRadiusMeters;
+
+                if (canSpeakAmbient)
                 {
+                    unansweredProactiveCount = Mathf.Min(4, unansweredProactiveCount + 1);
+                    lastProactiveFiredUnscaled = Time.unscaledTime;
                     NativeDialogueUI.PresentReply(target, target.CharaName, cmd.SayText, cmd.Emotion, cmd.Blush, cmd.DecodedClip, null);
                     IslandEventJournal.RecordDialogueExchange(target, target.CharaName, string.Empty, cmd.SayText, cmd.Action);
                 }
@@ -1516,36 +1941,46 @@ namespace DearLink.AI
                 {
                     string actDesc = IslandEventJournal.DescribeIntentChinese(cmd.Action);
                     if (!string.IsNullOrEmpty(actDesc))
-                        IslandEventJournal.RecordActorEvent(target, "自主决定" + actDesc, 25f);
+                        IslandEventJournal.RecordActorEvent(target, "决定" + actDesc, 25f, 0.62f, 25f);
                 }
 
                 if (!string.IsNullOrEmpty(cmd.Action) && cmd.Action != "none")
-                    TryExecuteIntent(target, targetKey, cmd.Action);
+                {
+                    if (playerBusy && (cmd.Action == "approach_talk" || cmd.Action.StartsWith("invite_")))
+                        continue;
+                    TryExecuteIntent(target, targetKey, cmd.Action, false);
+                }
             }
         }
 
-        private static bool ViolatesPhysiologicalRedline(AgentActor girl, string intent)
+        private static bool ViolatesPhysiologicalRedline(AgentActor girl, string intent, bool isExplicitDialogueIntent)
         {
-            if (girl.AgentData == null || girl.AgentData.StatsTable == null)
+            if (girl.AgentData == null)
                 return false;
 
             if (girl.AgentData.SickState != null && girl.AgentData.SickState.ID > -1)
                 return true;
 
             State.Type st = girl.StateType;
-            if (st == State.Type.Sleep || st == State.Type.Bath || st == State.Type.Toilet || st == State.Type.Collapse || st == State.Type.Cold || st == State.Type.Hurt)
+            if (st == State.Type.Collapse || st == State.Type.Cold || st == State.Type.Hurt)
                 return true;
 
-            Dictionary<int, float> stats = girl.AgentData.StatsTable;
-            float hunger;
-            if (stats.TryGetValue((int)StatusType.Hunger, out hunger) && hunger < 20f
-                && intent != "search_eat" && intent != "search_cook" && intent != "invite_eat")
+            // For background autonomous roam, don't interrupt active sleep/bath/toilet;
+            // for explicit dialogue decisions, allow preemption (except toilet/collapse)!
+            if (!isExplicitDialogueIntent && (st == State.Type.Sleep || st == State.Type.Bath || st == State.Type.Toilet))
+                return true;
+            if (st == State.Type.Toilet)
                 return true;
 
-            float physical;
-            if (stats.TryGetValue((int)StatusType.Physical, out physical) && physical < 15f
-                && intent != "search_sleep" && intent != "search_break" && intent != "invite_sleep" && intent != "invite_break")
-                return true;
+            // NOTE: Never block explicit actions on `hunger < 20` because `AI1116_AgentWelfare`
+            // holds Hunger floor at `5` when no food is carried! Only guard background autonomous roam at critical `<= 4f`.
+            if (!isExplicitDialogueIntent && girl.AgentData.StatsTable != null)
+            {
+                float hunger;
+                if (girl.AgentData.StatsTable.TryGetValue((int)StatusType.Hunger, out hunger) && hunger <= 4f
+                    && intent != "search_eat" && intent != "search_cook" && intent != "invite_eat")
+                    return true;
+            }
 
             return false;
         }
@@ -1582,43 +2017,93 @@ namespace DearLink.AI
             }
         }
 
-        private static string DescribeBodyFeeling(AgentActor girl)
+        /// <summary>
+        /// Calibrated against native `AIProject.AgentProfile` &amp; `StatusProfile` borders
+        /// (accounting for `AI1116_AgentWelfare`'s `Hunger/Stamina floor = 5`):
+        /// - Hunger: only notable at `<= 18f` (`<= 10f` hungry), NEVER at `45f`!
+        /// - Physical/Stamina: only notable at `<= 20f` (`<= 11f` tired), NEVER at `45f`!
+        /// - Mood: low `<= 18f`, high `>= 82f`.
+        /// - Temperature: uses live `AgentProfile._coldTempBorder` (`20f`) / `_hotTempBorder` (`80f`).
+        /// - Dirty: `>= 80`, Tiredness: `>= 82`.
+        /// - In conversational mode (`forChat == true`), applies a 10-minute sensory adaptation cooldown
+        ///   after she mentions a bodily need once so she never nags about being hungry on repeat!
+        /// </summary>
+        private static string DescribeBodyFeeling(AgentActor girl, bool forChat = true)
         {
             if (girl == null || girl.AgentData == null || girl.AgentData.StatsTable == null)
-                return "精神尚可";
+                return "身体舒适、状态自然";
 
             List<string> parts = new List<string>();
             Dictionary<int, float> stats = girl.AgentData.StatsTable;
+            float now = Time.unscaledTime;
+
             float hunger;
             if (stats.TryGetValue((int)StatusType.Hunger, out hunger))
             {
-                if (hunger < 25f) parts.Add("肚子明显饿了");
-                else if (hunger < 45f) parts.Add("稍微有点饿");
-                else if (hunger > 80f) parts.Add("吃得很饱");
+                bool suppressHunger = forChat && (now - lastHungerMentionUnscaled) < FeelingRepeatCooldownSeconds;
+                if (!suppressHunger)
+                {
+                    if (hunger <= 10f) parts.Add("肚子有些饿了（刚提过就不用反复说）");
+                    else if (hunger <= 18f) parts.Add("稍微有一点点馋");
+                }
+                if (hunger >= 88f) parts.Add("刚吃饱很满足");
             }
+
             float stamina;
             if (stats.TryGetValue((int)StatusType.Physical, out stamina))
             {
-                if (stamina < 25f) parts.Add("身体很疲倦想休息");
-                else if (stamina < 45f) parts.Add("稍微有点累");
-                else if (stamina > 75f) parts.Add("精力充沛");
+                bool suppressTired = forChat && (now - lastTiredMentionUnscaled) < FeelingRepeatCooldownSeconds;
+                if (!suppressTired)
+                {
+                    if (stamina <= 11f) parts.Add("走了不少路想歇一歇");
+                    else if (stamina <= 20f) parts.Add("稍微有一点点累");
+                }
+                if (stamina >= 85f) parts.Add("精神饱满");
             }
+
             float mood;
             if (stats.TryGetValue((int)StatusType.Mood, out mood))
             {
-                if (mood > 75f) parts.Add("心情愉悦放松");
-                else if (mood < 30f) parts.Add("情绪有些低落烦闷");
+                if (mood >= 82f) parts.Add("心情愉悦温柔");
+                else if (mood <= 18f) parts.Add("情绪略微有些低落");
             }
+
+            float coldBorder = 20f;
+            float hotBorder = 80f;
+            try
+            {
+                if (GameResources.IsInstance() && GameResources.Instance.AgentProfile != null)
+                {
+                    AgentProfile ap = GameResources.Instance.AgentProfile;
+                    if (ColdBorderField != null) coldBorder = (float)ColdBorderField.GetValue(ap);
+                    if (HotBorderField != null) hotBorder = (float)HotBorderField.GetValue(ap);
+                }
+            }
+            catch
+            {
+            }
+
             float temp;
             if (stats.TryGetValue((int)StatusType.Temperature, out temp))
             {
-                if (temp < 28f) parts.Add("觉得身上有点冷");
-                else if (temp > 78f) parts.Add("觉得身上有些燥热");
+                bool suppressTemp = forChat && (now - lastTempMentionUnscaled) < FeelingRepeatCooldownSeconds;
+                if (!suppressTemp)
+                {
+                    if (temp <= coldBorder) parts.Add("觉得海风有点凉");
+                    else if (temp >= hotBorder) parts.Add("觉得身上有些热");
+                }
             }
-            if (girl.ChaControl != null && girl.ChaControl.fileGameInfo2 != null && girl.ChaControl.fileGameInfo2.Dirty > 65)
-                parts.Add("身上出了汗想洗澡");
 
-            return parts.Count > 0 ? string.Join("，", parts.ToArray()) : "身体舒适、状态自然";
+            if (girl.ChaControl != null && girl.ChaControl.fileGameInfo2 != null)
+            {
+                ChaFileGameInfo2 g2 = girl.ChaControl.fileGameInfo2;
+                if (g2.Dirty >= 80 && (!forChat || (now - lastDirtyMentionUnscaled) >= FeelingRepeatCooldownSeconds))
+                    parts.Add("出了些汗想冲个澡");
+                if (g2.Tiredness >= 82 && (!forChat || (now - lastTiredMentionUnscaled) >= FeelingRepeatCooldownSeconds))
+                    parts.Add("有点犯困");
+            }
+
+            return parts.Count > 0 ? string.Join("，", parts.ToArray()) : "身体舒适放松，注意力都在博士和眼前的相处上";
         }
 
         internal static string DescribeActivity(AgentActor actor)
@@ -1627,7 +2112,7 @@ namespace DearLink.AI
                 return "空闲";
             PlayerActor player = IsMapReady() ? Map.Instance.Player : null;
             if ((player != null && player.Partner == actor) || actor.Mode == Desire.ActionType.Date)
-                return "正与玩家结伴同行";
+                return "正与博士结伴同行";
 
             switch (actor.StateType)
             {
@@ -1647,12 +2132,24 @@ namespace DearLink.AI
                     return "在附近自由活动";
             }
         }
+
+        private static bool ContainsAny(string text, string[] needles)
+        {
+            if (string.IsNullOrEmpty(text) || needles == null)
+                return false;
+            for (int i = 0; i < needles.Length; i++)
+            {
+                if (text.IndexOf(needles[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
+        }
     }
 
     /// <summary>
-    /// Soft Courtesy Mode Harmony Guard: prevents non-active girls from aggressively chasing/interrupting
-    /// the player (`SearchPlayerToTalk`, `ChaseToTalk`, `Encounter`, `Ovation`) while the player is
-    /// interacting with or close to the single currently controlled character.
+    /// Soft Courtesy Mode Harmony Guard #1: intercepts ALL 27 courtship, H-invitation, reverse-rape,
+    /// yobai/co-sleep, date-invite, gift/gimme, and forced talk `ActionType` transitions on non-active
+    /// girls, treating them as politely rejected and clearing their H/Lonely/Gift/Want desires.
     /// </summary>
     [HarmonyPatch(typeof(AgentActor), "ChangeBehavior", new Type[] { typeof(Desire.ActionType) })]
     internal static class SoftCourtesyChangeBehaviorPatch
@@ -1663,6 +2160,50 @@ namespace DearLink.AI
             {
                 type = Desire.ActionType.Normal;
             }
+        }
+    }
+
+    /// <summary>
+    /// Soft Courtesy Mode Harmony Guard #2: prevents non-active girls from passing `CanRevRape()`
+    /// checks to force-seduce/interrupt the player when Courtesy Non-Interference Mode is enabled.
+    /// </summary>
+    [HarmonyPatch(typeof(AgentActor), "CanRevRape")]
+    internal static class SoftCourtesyBlockRevRapePatch
+    {
+        private static bool Prefix(AgentActor __instance, ref bool __result)
+        {
+            if (PerceptionAndArbiter.IsCourtesyProtectedNonActiveGirl(__instance))
+            {
+                PerceptionAndArbiter.ApplyPoliteAutoRejectionState(__instance);
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Soft Courtesy Mode Harmony Guard #3: prevents non-active girls from hijacking a resting/sleeping
+    /// player via `AdvEventStart_SleepingPlayer(PlayerActor player)` yobai/wake ADV events.
+    /// </summary>
+    [HarmonyPatch(typeof(AgentActor), "AdvEventStart_SleepingPlayer", new Type[] { typeof(PlayerActor) })]
+    internal static class SoftCourtesyBlockSleepingPlayerAdvPatch
+    {
+        private static bool Prefix(AgentActor __instance, PlayerActor player)
+        {
+            if (PerceptionAndArbiter.IsCourtesyProtectedNonActiveGirl(__instance))
+            {
+                PerceptionAndArbiter.ApplyPoliteAutoRejectionState(__instance);
+                try
+                {
+                    __instance.ChangeBehavior(Desire.ActionType.Normal);
+                }
+                catch
+                {
+                }
+                return false;
+            }
+            return true;
         }
     }
 }

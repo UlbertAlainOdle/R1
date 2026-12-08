@@ -237,7 +237,13 @@ namespace DearLink.AI
             ChaControl cha = GetPrimaryFemale();
             if (cha != null && cha.fileParam != null && !string.IsNullOrEmpty(cha.fileParam.fullname))
             {
-                IslandEventJournal.RecordSharedPlayerEvent(cha.fileParam.fullname, "与玩家开始了亲密独处（H场景）");
+                IslandEventJournal.RecordSharedPlayerEvent(
+                    cha.fileParam.fullname,
+                    "与博士开始了亲密独处（H场景）",
+                    0.96f,
+                    180f,
+                    "witnessed_h_other",
+                    28f);
                 QueueStageWhisper("h_start", 2.8f);
             }
         }
@@ -310,7 +316,11 @@ namespace DearLink.AI
 
             IslandEventJournal.RecordSharedPlayerEvent(
                 fullName,
-                string.Format("刚刚在海岛（{0}）与玩家亲密缠绵了约 {1} 分钟（高潮 {2} 次）", env, mins, orgasmCount));
+                string.Format("在海岛（{0}）与博士亲密缠绵了约 {1} 分钟（变换 {2} 次姿势，高潮 {3} 次）", env, mins, poseCount, orgasmCount),
+                0.98f,
+                210f,
+                "witnessed_h_other",
+                28f);
 
             string personaId = isSaya ? "saya" : ("npc_" + fullName);
             StringBuilder sb = new StringBuilder(640);

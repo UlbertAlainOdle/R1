@@ -237,9 +237,18 @@ namespace DearLink.AI
             }
 
             // Let AI proactively greet on contact if we haven't just spoken moments ago!
-            if (!waitingResponse && (Time.unscaledTime - lastDialogueActivityUnscaled) >= 24f)
+            // If a special witnessed/afterglow/completed-activity hook is waiting, consume it immediately!
+            if (!waitingResponse && (Time.unscaledTime - lastDialogueActivityUnscaled) >= 20f)
             {
-                TriggerProactiveMessage(girl, key, "contact_greeting", "玩家刚刚走近并与你接触开启面对面交流");
+                SpecialTopicHook hook = IslandEventJournal.TryConsumeSpecialProactiveTopic(girl.CharaName);
+                if (hook != null)
+                {
+                    TriggerProactiveMessage(girl, key, "special_" + hook.TriggerKind, hook.PromptHint);
+                }
+                else
+                {
+                    TriggerProactiveMessage(girl, key, "contact_greeting", "博士刚刚走近并与你接触开启面对面交流，请结合你们之前发生过的事或当下情境自然开口，不要只机械复读天气或饥饿");
+                }
             }
         }
 
@@ -248,6 +257,7 @@ namespace DearLink.AI
             if (girl == null || girl.ChaControl == null || waitingResponse || pttRecording || PerceptionAndArbiter.IsHSceneActive())
                 return;
 
+            PerceptionAndArbiter.NotifyUserSpoke();
             TouchDialogueActivity();
             waitingResponse = true;
 
@@ -370,6 +380,7 @@ namespace DearLink.AI
                 OrientGirlTowardPlayer(girl);
             }
 
+            PerceptionAndArbiter.NotifyUserSpoke();
             TouchDialogueActivity();
             pttRecording = true;
             DisplayAppropriateCaption(activeDisplayName, "（正在倾听……松开 V 键发送）", true, activeSceneMode == "hscene");
@@ -421,6 +432,7 @@ namespace DearLink.AI
             int girlKey = activeGirlKey;
             string mode = activeSceneMode;
 
+            PerceptionAndArbiter.NotifyUserSpoke();
             TouchDialogueActivity();
             waitingResponse = true;
             if (inputField != null)

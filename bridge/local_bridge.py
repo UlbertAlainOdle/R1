@@ -1,15 +1,17 @@
-"""Illusion Local Bridge Daemon v1.0 (AI-Syoujyo + HoneySelect 2 <-> DGX Spark Dear).
+"""Illusion Local Bridge Daemon v4.0 (AI-Syoujyo + HoneySelect 2 <-> DGX Spark Dear).
 
 Listens strictly on 127.0.0.1:18765 so Unity 2018 (.NET 4.x) plugins communicate
 over fast, zero-TLS local HTTP JSON + WAV endpoints while this daemon handles:
 - Tailscale HTTPS communication with DGX Spark (`--noproxy` safe for `.ts.net`)
 - Windows 16kHz mono PCM16 Push-to-Talk microphone capture -> Spark `:18103` ASR
-- Spark `:18104` Qwen3-TTS 24kHz s16le PCM -> standard WAV cache for `ChaControl.asVoice`
+- Spark `:18104` Qwen3-TTS 24kHz s16le PCM -> standard WAV cache for `VoiceCoordinator`
 - Live in-game character card soul binding (`POST /souls/bind_main`) + cross-game resolution
-- Discrete island event reactions (`item_delivered`, `girl_encounter`, `day_transition`)
-- H-Scene whisper mode (`scene_mode == "hscene"`)
+- Bidirectional dialogue -> action inference (both player requests AND character self-declared desires,
+  with co-interaction priority when Doctor is nearby!)
+- Four-category timestamped event memory ledger with dynamic salience & anti-repetition tracking
+  (100% compatible with existing Spark v3.0 endpoints without requiring Spark redeployment!)
+- Physiological sensory-adaptation cooldowns (eliminating repetitive hunger/status complaining)
 - Durable offline episode outbox (`data/outbox/*.json`) for HoneySelect 2 & AI-Syoujyo
-- Automatic graceful fallback to built-in local responder when Spark is offline
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -59,6 +62,44 @@ ALLOWED_ACTIONS = {
     "invite_sleep",
 }
 
+ACTION_ALIASES = {
+    "follow": "follow_player",
+    "pair_walk": "follow_player",
+    "walk_together": "follow_player",
+    "date": "date_pair_walk",
+    "hold_hands": "date_pair_walk",
+    "unfollow": "stop_follow",
+    "dismiss": "stop_follow",
+    "free_roam": "release_to_native",
+    "talk": "approach_talk",
+    "approach": "approach_talk",
+    "eat": "search_eat",
+    "drink": "search_drink",
+    "cook": "search_cook",
+    "sleep": "search_sleep",
+    "bath": "search_bath",
+    "shower": "search_bath",
+    "rest": "search_break",
+    "break": "search_break",
+    "sit": "search_break",
+    "wash": "wash_face",
+    "animal": "pet_animal",
+    "cat": "pet_animal",
+    "storage": "check_storage",
+    "chest": "check_storage",
+    "gather": "gather_items",
+}
+
+FACILITY_REQUIREMENTS = {
+    "search_cook": "厨房料理台",
+    "search_bath": "浴池淋浴间",
+    "search_sleep": "床铺卧榻",
+    "invite_sleep": "床铺卧榻",
+    "wash_face": "洗手洗漱台",
+    "pet_animal": "小动物活动点",
+    "check_storage": "储物箱",
+}
+
 ALLOWED_EMOTIONS = {
     "neutral",
     "happy",
@@ -82,8 +123,30 @@ PERSONALITY_LABELS = {
     9: "直爽豪迈",
 }
 
+REFUSAL_RE = re.compile(r"不想|不要|先不|待会再|等会再|改天|太累|没空|拒绝|算了|不用了")
+PAST_QUERY_RE = re.compile(r"刚才|刚刚|之前|上次|记得|昨天|前天|亲密|缠绵|舒服|礼物|牵手|约会|做了什么|发生")
+HUNGER_TALK_RE = re.compile(r"饿|肚子|吃饭|吃点|填饱|食物")
+TIRED_TALK_RE = re.compile(r"好累|疲倦|犯困|想睡")
+BATH_TALK_RE = re.compile(r"出汗|洗澡|沐浴|泡澡|黏糊")
 
-def atomic_write_json(path: Path, payload: dict) -> None:
+CATEGORY_DISPLAY = {
+    "SHARED": "与博士共同经历",
+    "OTHERS": "看到他人互动",
+    "PLAYER": "看到博士做的事",
+    "SELF": "你自己做的事",
+    "GLOBAL": "海岛环境",
+}
+
+CATEGORY_BASE_HALF_LIFE_MIN = {
+    "SHARED": 180.0,
+    "OTHERS": 75.0,
+    "PLAYER": 25.0,
+    "SELF": 30.0,
+    "GLOBAL": 8.0,
+}
+
+
+def atomic_write_json(path: Path, payload: dict | list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -102,6 +165,342 @@ def wrap_pcm24k_to_wav(pcm_s16le: bytes, sample_rate: int = 24000) -> bytes:
     return buf.getvalue()
 
 
+def check_facility_compatible(action: str, nearby_facilities: list) -> bool:
+    req = FACILITY_REQUIREMENTS.get(action)
+    if not req:
+        return True
+    if not nearby_facilities:
+        return True
+    joined = " ".join(str(x) for x in nearby_facilities)
+    return req in joined
+
+
+def degrade_missing_facility_action(action: str, nearby_facilities: list, dist_player: float) -> str:
+    if check_facility_compatible(action, nearby_facilities):
+        return action
+    if action == "search_cook":
+        return "invite_eat" if dist_player <= 18.0 else "search_eat"
+    if action in ("search_sleep", "invite_sleep"):
+        return "invite_break" if dist_player <= 18.0 else "search_break"
+    return "none"
+
+
+def infer_action_from_turn(
+    user_msg: str,
+    reply_text: str,
+    current_action: str,
+    perception: dict | None,
+    scene_mode: str = "island",
+) -> str:
+    """Bidirectional dialogue-to-action inference (v4.0):
+    1. Preserves & co-interaction-upgrades valid LLM actions (e.g. upgrading solo `search_eat` to
+       `invite_eat` if she explicitly invited Doctor in `reply_text` while nearby).
+    2. Rescues `action="none"` BOTH when the player asked for an action AND when the character
+       herself declared what she wants/plans to do in `reply_text` (e.g. '我想去吃点东西', '我们一起去吃饭吧',
+       '我去洗个澡', '我陪你一起走')!
+    """
+    if scene_mode == "hscene":
+        return "none"
+
+    act = ACTION_ALIASES.get(str(current_action or "none").strip().lower(), str(current_action or "none").strip().lower())
+    if act not in ALLOWED_ACTIONS:
+        act = "none"
+
+    perc = perception or {}
+    facilities = perc.get("nearby_facilities") or []
+    p_state = perc.get("player_state") or {}
+    s_state = perc.get("self_state") or {}
+    dist_player = float(p_state.get("distance_m") or s_state.get("distance_to_player_m") or 12.0)
+
+    r = (reply_text or "").strip()
+    u = "" if (user_msg or "").startswith("[PROACTIVE") else (user_msg or "").strip()
+
+    # Co-interaction upgrade when model picked solo eat/rest/sleep while inviting Doctor nearby
+    if act != "none":
+        if dist_player <= 20.0 and any(k in r for k in ("一起", "陪我", "我们去", "一块")):
+            if act == "search_eat":
+                act = "invite_eat"
+            elif act == "search_break":
+                act = "invite_break"
+            elif act == "search_sleep":
+                act = "invite_sleep"
+        return degrade_missing_facility_action(act, facilities, dist_player)
+
+    if not r or REFUSAL_RE.search(r):
+        return "none"
+
+    inferred = "none"
+
+    # A. Player explicit request + girl warm agreement
+    if u:
+        if any(k in u for k in ("别跟", "不用跟", "自己去玩", "自由活动", "解散", "不用陪")):
+            inferred = "stop_follow"
+        elif any(k in u for k in ("牵手", "约会散步", "十指相扣")):
+            inferred = "date_pair_walk"
+        elif any(k in u for k in ("跟我走", "跟我来", "跟着我", "陪我走", "一起走", "带我去", "跟上")):
+            inferred = "follow_player"
+        elif any(k in u for k in ("陪我吃", "一起吃饭", "一块吃", "一起去吃")):
+            inferred = "invite_eat"
+        elif any(k in u for k in ("陪我睡", "一起睡", "回房睡", "一起休息")):
+            inferred = "invite_sleep"
+        elif any(k in u for k in ("陪我坐", "坐会儿", "一起歇")):
+            inferred = "invite_break"
+        elif any(k in u for k in ("去做饭", "做顿饭", "下厨", "做点吃的", "去料理")):
+            inferred = "search_cook"
+        elif any(k in u for k in ("去吃饭", "找点吃的", "去吃东西", "去吃吧")):
+            inferred = "search_eat"
+        elif any(k in u for k in ("去喝水", "喝点东西", "喝杯")):
+            inferred = "search_drink"
+        elif any(k in u for k in ("去洗澡", "洗个澡", "泡个澡", "去沐浴")):
+            inferred = "search_bath"
+        elif any(k in u for k in ("去睡觉", "睡一觉", "上床休息")):
+            inferred = "search_sleep"
+        elif any(k in u for k in ("去休息", "歇会儿", "坐下歇")):
+            inferred = "search_break"
+        elif any(k in u for k in ("摸摸猫", "逗猫", "找小动物")):
+            inferred = "pet_animal"
+
+    # B. Character's OWN declared intention in `reply_text` (flexible natural Chinese phrasing!)
+    if inferred == "none":
+        co_near = dist_player <= 20.0
+        if re.search(r"(?:一起|陪我|一块|我们)[^，。！？]{0,6}(?:去吃|吃饭|吃点|尝尝)", r):
+            inferred = "invite_eat" if co_near else "search_eat"
+        elif re.search(r"(?:一起|陪我|我们)[^，。！？]{0,6}(?:去坐|坐下|避雨|避避雨|歇会|歇一会|休息)", r) or "去那边坐" in r:
+            inferred = "invite_break" if co_near else "search_break"
+        elif re.search(r"(?:一起|陪我|我们)[^，。！？]{0,6}(?:回屋睡|回房睡|去睡|上床休息|回屋休息|回房休息)", r):
+            inferred = "invite_sleep" if co_near else "search_sleep"
+        elif re.search(r"牵(?:着你的)?手[^，。！？]{0,6}(?:走|散步|逛)", r):
+            inferred = "date_pair_walk" if co_near else "none"
+        elif re.search(r"(?:跟你|跟着你|陪你)[^，。！？]{0,5}(?:一起)?(?:走|去|逛|转)", r):
+            inferred = "follow_player" if co_near else "approach_talk"
+        elif re.search(r"(?:我去|先去|想去|给你)[^，。！？]{0,6}(?:做饭|下厨|料理台|做点吃的|做顿饭)", r):
+            inferred = "search_cook"
+        elif re.search(r"(?:我去|先去|想去|去找)[^，。！？]{0,6}(?:吃饭|吃点|找点吃|吃的|填饱肚子|吃东西)", r):
+            inferred = "invite_eat" if (co_near and ("一起" in r or "陪我" in r)) else "search_eat"
+        elif re.search(r"(?:我去|先去|想去|去找)[^，。！？]{0,5}(?:喝口水|喝点水|喝水|找点喝)", r):
+            inferred = "search_drink"
+        elif re.search(r"(?:我去|先去|想去)[^，。！？]{0,5}(?:洗个?澡|冲个?澡|泡个?澡|沐浴)", r):
+            inferred = "search_bath"
+        elif re.search(r"(?:我去|先去|想去)[^，。！？]{0,5}(?:睡一?觉|睡一?会儿?|上床睡|床上躺)", r):
+            inferred = "search_sleep"
+        elif re.search(r"(?:我去|先去|想去|找个?地方)[^，。！？]{0,5}(?:坐一?会儿?|歇一?会儿?|坐下歇)", r):
+            inferred = "invite_break" if (co_near and "一起" in r) else "search_break"
+        elif re.search(r"(?:我去|先去|想去)[^，。！？]{0,5}(?:摸摸|逗逗|找)[^，。！？]{0,4}(?:猫|小动物)", r):
+            inferred = "pet_animal"
+
+    if inferred == "none":
+        return "none"
+    return degrade_missing_facility_action(inferred, facilities, dist_player)
+
+
+class DynamicEventMemoryLedger:
+    """Persists 4-category timestamped island & cross-game events (`SHARED`, `OTHERS`, `PLAYER`, `SELF`)
+    with dynamic salience decay and anti-repetition mention tracking on Windows (`data/island_event_ledger.json`).
+    Ensures that even without redeploying DGX Spark, Spark's `/chat` prompt receives clearly attributed,
+    timestamped, salience-ranked events and stops repeating current weather/hunger!
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.RLock()
+        self.records: dict[str, dict] = self._load()
+        self.topic_cooldowns: dict[str, float] = {}  # e.g. {"hunger": ts, "tired": ts, "bath": ts}
+
+    def _load(self) -> dict[str, dict]:
+        if not self.path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _save(self) -> None:
+        if len(self.records) > 120:
+            ordered = sorted(
+                self.records.items(),
+                key=lambda kv: (float(kv[1].get("base_importance", 0.5)), float(kv[1].get("unix_ts", 0))),
+            )
+            for k, _ in ordered[:-96]:
+                self.records.pop(k, None)
+        atomic_write_json(self.path, self.records)
+
+    def ingest_structured_events(self, girl_name: str, structured: list) -> None:
+        if not structured or not isinstance(structured, list):
+            return
+        changed = False
+        now = time.time()
+        with self.lock:
+            for item in structured:
+                if not isinstance(item, dict):
+                    continue
+                ev_id = str(item.get("id") or "").strip()
+                text = str(item.get("text") or "").strip()
+                if not ev_id or not text:
+                    continue
+                cat = str(item.get("category") or "SELF").upper()
+                if cat not in CATEGORY_DISPLAY:
+                    cat = "SELF"
+                existing = self.records.get(ev_id)
+                c_sharp_mentions = int(item.get("mentioned") or 0)
+                if existing is None:
+                    base_imp = 0.94 if ("亲密" in text or "礼物" in text or "心愿" in text) else (
+                        0.86 if cat in ("SHARED", "OTHERS") else (0.66 if cat in ("PLAYER", "SELF") else 0.25)
+                    )
+                    self.records[ev_id] = {
+                        "id": ev_id,
+                        "girl": girl_name,
+                        "category": cat,
+                        "unix_ts": float(item.get("unix_ts") or now),
+                        "game_time": str(item.get("game_time") or ""),
+                        "base_importance": base_imp,
+                        "half_life_min": CATEGORY_BASE_HALF_LIFE_MIN.get(cat, 30.0),
+                        "mentioned": c_sharp_mentions,
+                        "text": text,
+                    }
+                    changed = True
+                elif c_sharp_mentions > int(existing.get("mentioned") or 0):
+                    existing["mentioned"] = c_sharp_mentions
+                    changed = True
+            if changed:
+                self._save()
+
+    def ingest_episode_milestone(self, girl_name: str, ep: dict) -> None:
+        ep_id = "ep_" + str(ep.get("episode_id") or uuid.uuid4().hex[:10])
+        summary = str(ep.get("summary") or ep.get("romantic_summary") or "").strip()
+        if not summary:
+            return
+        with self.lock:
+            if ep_id not in self.records:
+                self.records[ep_id] = {
+                    "id": ep_id,
+                    "girl": girl_name,
+                    "category": "SHARED",
+                    "unix_ts": time.time(),
+                    "game_time": time.strftime("%m-%d %H:%M"),
+                    "base_importance": 0.98,
+                    "half_life_min": 240.0,
+                    "mentioned": 0,
+                    "text": f"你与博士的重要亲密回忆：{summary}",
+                }
+                self._save()
+
+    def is_feeling_on_cooldown(self, kind: str, cooldown_sec: float = 600.0) -> bool:
+        with self.lock:
+            last = self.topic_cooldowns.get(kind, 0.0)
+            return (time.time() - last) < cooldown_sec
+
+    def observe_reply_for_anti_repetition(self, girl_name: str, reply_text: str) -> None:
+        text = (reply_text or "").strip()
+        if not text:
+            return
+        now = time.time()
+        changed = False
+        with self.lock:
+            if HUNGER_TALK_RE.search(text):
+                self.topic_cooldowns["hunger"] = now
+            if TIRED_TALK_RE.search(text):
+                self.topic_cooldowns["tired"] = now
+            if BATH_TALK_RE.search(text):
+                self.topic_cooldowns["bath"] = now
+
+            tokens = [
+                kw for kw in ("亲密", "缠绵", "高潮", "礼物", "心愿", "牵手", "约会", "钓鱼", "料理", "做饭", "洗澡", "小猫")
+                if kw in text
+            ]
+            for rec in self.records.values():
+                if girl_name and rec.get("girl") and rec["girl"].casefold() != girl_name.casefold():
+                    continue
+                if (now - float(rec.get("unix_ts") or now)) < 4.0:
+                    continue
+                r_txt = str(rec.get("text") or "")
+                # Check shared keywords or witnessed NPC names
+                hit = any(tok in r_txt for tok in tokens)
+                if not hit:
+                    for m in re.findall(r"「([^」]{2,16})」", r_txt):
+                        if m.casefold() != (girl_name or "").casefold() and m in text:
+                            hit = True
+                            break
+                if hit:
+                    rec["mentioned"] = int(rec.get("mentioned") or 0) + 1
+                    changed = True
+            if changed:
+                self._save()
+
+    def build_enriched_session_events(self, girl_name: str, raw_session_events: list, user_query: str) -> list[str]:
+        """Combines C# live `session_events` with persisted high-salience 4-category milestones
+        (e.g. earlier H-scenes, gifts, witnessed Doctor+NPC events) and appends a crisp topic-focus
+        rule so Spark's LLM naturally references past milestones without repeating present hunger/weather!
+        """
+        now = time.time()
+        asking_past = bool(PAST_QUERY_RE.search(user_query or ""))
+
+        persisted_lines: list[tuple[float, str]] = []
+        with self.lock:
+            for rec in self.records.values():
+                if girl_name and rec.get("girl") and rec["girl"].casefold() != girl_name.casefold():
+                    continue
+                age_min = max(0.0, (now - float(rec.get("unix_ts") or now)) / 60.0)
+                if age_min > 720.0:  # older than 12 hours handled by Dear KB
+                    continue
+                half_life = max(4.0, float(rec.get("half_life_min") or 30.0))
+                base_imp = float(rec.get("base_importance") or 0.5)
+                mentions = int(rec.get("mentioned") or 0)
+                decay = math.pow(0.5, age_min / half_life)
+                mention_factor = 1.15 if mentions == 0 else (0.45 if mentions == 1 else 0.25)
+                q_boost = 0.35 if (asking_past and rec.get("category") == "SHARED") else 0.0
+                salience = base_imp * decay * mention_factor + q_boost
+                if salience < 0.32 and not asking_past:
+                    continue
+
+                cat = str(rec.get("category") or "SELF")
+                cat_label = CATEGORY_DISPLAY.get(cat, "海岛记忆")
+                rel = "刚刚" if age_min < 1.0 else (
+                    f"{int(round(age_min))}分钟前" if age_min < 60.0 else f"{age_min / 60.0:.1f}小时前"
+                )
+                gtime = str(rec.get("game_time") or "").strip()
+                stamp = f"{gtime}·{rel}" if gtime else rel
+                badge = "｜★高重要度·可自然提起" if (salience >= 0.78 and mentions == 0) else (
+                    "｜已聊过勿重复刷屏" if mentions > 0 else ""
+                )
+                line = f"[{cat_label}｜{stamp}{badge}] {rec.get('text')}"
+                persisted_lines.append((salience, line))
+
+        persisted_lines.sort(key=lambda x: x[0], reverse=True)
+
+        merged: list[str] = []
+        seen_snippets: set[str] = set()
+
+        # First inject top 4 persisted high-salience milestones (e.g. earlier H-scenes / gifts / witnessed events)
+        for _, p_line in persisted_lines[:4]:
+            key_snip = re.sub(r"^\[[^\]]+\]\s*", "", p_line)[:26]
+            if key_snip not in seen_snippets:
+                seen_snippets.add(key_snip)
+                merged.append(p_line)
+
+        # Next append live C# 4-category timeline items
+        directive_lines: list[str] = []
+        for raw in (raw_session_events or [])[-12:]:
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            if s.startswith("【★"):
+                directive_lines.append(s)
+                continue
+            key_snip = re.sub(r"^\[[^\]]+\]\s*", "", s)[:26]
+            if key_snip not in seen_snippets:
+                seen_snippets.add(key_snip)
+                merged.append(s)
+
+        merged = merged[-10:]
+        merged.extend(directive_lines[:1])
+        merged.append(
+            "【对话自然度与记忆运用准则】请明确区分上方四类事件主语（你自己做的事 / 看到博士做的事 / 看到他人与博士互动 / 与博士共同经历）及时间远近；"
+            "优先自然呼应高重要度共同经历（如先前的亲密缠绵、礼物、约定）或刚目睹的互动，严禁每轮只机械复读当前天气或喊肚子饿！"
+        )
+        return merged[-12:]
+
+
 class BridgeState:
     def __init__(self) -> None:
         for folder in (CONFIG_DIR, OUTBOX_DIR, SENT_DIR, LOG_DIR):
@@ -113,6 +512,7 @@ class BridgeState:
         self.souls_cfg = self._load_json(self.souls_cfg_path, {})
         self.dynamic_souls_path = DATA_DIR / "discovered_souls.json"
         self.dynamic_souls: dict[str, dict] = self._load_json(self.dynamic_souls_path, {})
+        self.event_ledger = DynamicEventMemoryLedger(DATA_DIR / "island_event_ledger.json")
         self.mic = WinMMRecorder()
         self.audio_cache: dict[str, tuple[float, bytes]] = {}
         self.pending_commands: list[dict] = []
@@ -258,7 +658,6 @@ class BridgeState:
             self.souls_cfg["bindings"] = bindings
             atomic_write_json(self.souls_cfg_path, self.souls_cfg)
 
-            # Demote previous main in dynamic_souls and promote matching girl
             for fp, entry in self.dynamic_souls.items():
                 short_hash = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:10]
                 if entry.get("display_name", "").casefold() == fullname.casefold():
@@ -304,6 +703,7 @@ class BridgeState:
             caps = dict(self.spark_capabilities) if spark_ok else {}
             return {
                 "ok": True,
+                "bridge_version": "4.0.0",
                 "bridge_online": True,
                 "spark_online": spark_ok,
                 "spark_last_error": self.spark_last_error,
@@ -419,6 +819,10 @@ class BridgeState:
         payload.setdefault("recorded_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
         payload.setdefault("privacy_mode", self.souls_cfg.get("privacy_for_main_memory", "romantic_summary"))
 
+        for p in payload.get("participants") or []:
+            if isinstance(p, dict) and p.get("display_name"):
+                self.event_ledger.ingest_episode_milestone(str(p["display_name"]), payload)
+
         sent_file = SENT_DIR / f"{episode_id}.json"
         outbox_file = OUTBOX_DIR / f"{episode_id}.json"
         if sent_file.is_file():
@@ -449,6 +853,36 @@ class BridgeState:
                 break
         return delivered
 
+    def _sanitize_perception_for_spark_chat(self, girl_name: str, raw_perception: dict, user_query: str) -> dict:
+        """Prepares `perception` before sending to Spark `/chat` so even an already-running
+        Spark v3.0 server receives:
+        1. De-obsessed physiological state (removing raw `hunger`/`stamina` integers when normal or
+           on sensory-adaptation cooldown so the LLM stops complaining about hunger every turn).
+        2. Salience-ranked 4-category timestamped `session_events` including persisted shared milestones.
+        """
+        perc = dict(raw_perception or {})
+        self.event_ledger.ingest_structured_events(girl_name, perc.get("structured_events") or [])
+
+        # Strip raw physiological integers from chat `self_state` unless genuinely critical & not on cooldown
+        s_state = dict(perc.get("self_state") or {})
+        for noisy_key in ("hunger", "stamina", "dirty", "tiredness", "temperature", "motivation", "immoral"):
+            s_state.pop(noisy_key, None)
+
+        feeling = str(perc.get("self_feeling") or "状态舒适自然")
+        if self.event_ledger.is_feeling_on_cooldown("hunger") and HUNGER_TALK_RE.search(feeling):
+            feeling = "身体状态平稳，注意力放在与博士的互动交流上"
+            s_state["body_condition"] = feeling
+        perc["self_feeling"] = feeling
+        perc["self_state"] = s_state
+
+        perc["session_events"] = self.event_ledger.build_enriched_session_events(
+            girl_name,
+            perc.get("session_events") or [],
+            user_query,
+        )
+        perc.pop("structured_events", None)
+        return perc
+
     # -- Perception & Discrete Events -----------------------------------------
     def record_perception(self, snapshot: dict) -> dict:
         with self.lock:
@@ -456,9 +890,25 @@ class BridgeState:
             queued = list(self.pending_commands)
             self.pending_commands.clear()
 
+        if isinstance(snapshot, dict):
+            focus_name = str(snapshot.get("active_focus_girl") or self.get_main_saya_name())
+            self.event_ledger.ingest_structured_events(focus_name, snapshot.get("structured_events") or [])
+
+        p_state = (snapshot.get("player_state") or {}) if isinstance(snapshot, dict) else {}
+        dist_player = float(p_state.get("distance_m") or 99.0)
+        player_busy = bool(p_state.get("is_busy_focused", False))
+        facilities = (snapshot.get("nearby_facilities") or []) if isinstance(snapshot, dict) else []
+        unanswered_cnt = 0
+
         if isinstance(snapshot, dict) and isinstance(snapshot.get("autonomous_candidate"), dict):
             cand = snapshot["autonomous_candidate"]
             cand["soul"] = self.resolve_soul(cand, allow_auto_register=True)
+            unanswered_cnt = int(cand.get("unanswered_proactive_count") or 0)
+            # Enforce hunger cooldown on autonomous candidate too so Spark v3.0 doesn't spam hunger lines
+            if self.event_ledger.is_feeling_on_cooldown("hunger", 480.0):
+                cs = dict(cand.get("self_state") or {})
+                cs["hunger"] = max(75, int(cs.get("hunger") or 75))
+                cand["self_state"] = cs
 
         if self.check_spark_health():
             try:
@@ -468,21 +918,41 @@ class BridgeState:
                     main_name = self.get_main_saya_name()
                     listen_port = int(self.config.get("listen_port", 18765))
                     for cmd in remote.get("commands") or []:
-                        if self._is_valid_command(cmd):
-                            say_txt = str(cmd.get("say") or "").strip()
-                            is_saya_cmd = cmd.get("persona_id") == "saya" or (
-                                str(cmd.get("speaker_name") or "").casefold() == main_name.casefold()
-                            )
-                            if say_txt and is_saya_cmd and self.config.get("enable_tts_for_main_saya", True):
-                                aid = self._try_synthesize_tts(say_txt, str(cmd.get("emotion") or "neutral"))
-                                if aid:
-                                    cmd["audio_url"] = f"http://127.0.0.1:{listen_port}/audio/{aid}.wav"
+                        if not self._is_valid_command(cmd):
+                            continue
+                        act = str(cmd.get("action") or "none")
+                        say_txt = str(cmd.get("say") or "").strip()
+
+                        # Suppress repetitive hunger nagging in ambient autonomous speech
+                        if say_txt and HUNGER_TALK_RE.search(say_txt) and self.event_ledger.is_feeling_on_cooldown("hunger", 480.0):
+                            say_txt = ""
+                            cmd["say"] = ""
+
+                        # Co-Interaction Game Design Upgrade: if Doctor is nearby (<=16m) & idle, prefer inviting Doctor!
+                        if dist_player <= 16.0 and not player_busy and unanswered_cnt == 0:
+                            if act == "search_eat" and check_facility_compatible("invite_eat", facilities):
+                                act = "invite_eat"
+                                cmd["action"] = act
+                            elif act == "search_break" and check_facility_compatible("invite_break", facilities):
+                                act = "invite_break"
+                                cmd["action"] = act
+
+                        if say_txt:
+                            self.event_ledger.observe_reply_for_anti_repetition(str(cmd.get("speaker_name") or main_name), say_txt)
+
+                        is_saya_cmd = cmd.get("persona_id") == "saya" or (
+                            str(cmd.get("speaker_name") or "").casefold() == main_name.casefold()
+                        )
+                        if say_txt and is_saya_cmd and self.config.get("enable_tts_for_main_saya", True):
+                            aid = self._try_synthesize_tts(say_txt, str(cmd.get("emotion") or "neutral"))
+                            if aid:
+                                cmd["audio_url"] = f"http://127.0.0.1:{listen_port}/audio/{aid}.wav"
+                        if act != "none" or say_txt or cmd.get("switch_focus_to"):
                             queued.append(cmd)
                 return {"ok": True, "commands": queued}
             except Exception:
                 pass
 
-        # Offline fallback reactions for discrete island events (e.g. AgentWelfare item delivery)
         for ev in (snapshot.get("events") or [])[:4]:
             if isinstance(ev, dict) and ev.get("type") == "item_delivered":
                 name = str(ev.get("girl_name") or "她")
@@ -516,7 +986,7 @@ class BridgeState:
                     summary = str(ep.get("summary") or "").strip()
                     if summary:
                         notes.append(summary)
-                if len(notes) >= 3:
+                if len(notes) >= 5:
                     break
         return notes
 
@@ -528,13 +998,17 @@ class BridgeState:
         if not user_text:
             return {"ok": False, "error": "empty_message"}
 
+        raw_perception = req.get("perception") or self.latest_perception
+        sanitized_perception = self._sanitize_perception_for_spark_chat(
+            soul["display_name"], raw_perception, user_text
+        )
         memories = self._recent_memories_for(soul["persona_id"])
         enriched = {
             "soul": soul,
             "message": user_text,
             "scene_mode": scene_mode,
             "h_context": str(req.get("h_context") or ""),
-            "perception": req.get("perception") or self.latest_perception,
+            "perception": sanitized_perception,
             "recent_cross_game_memories": memories,
         }
 
@@ -549,16 +1023,26 @@ class BridgeState:
                     self.spark_last_error = f"{type(exc).__name__}: {exc}"
 
         if result is None:
-            result = self._local_fallback_reply(soul, user_text, enriched["perception"], memories, scene_mode)
+            result = self._local_fallback_reply(soul, user_text, sanitized_perception, memories, scene_mode)
 
         reply_text = str(result.get("reply_text") or "").strip()[:260]
         emotion = str(result.get("emotion") or "neutral").lower()
         if emotion not in ALLOWED_EMOTIONS:
             emotion = "neutral"
-        action = "none" if scene_mode == "hscene" else str(result.get("action") or "none").lower()
-        if action not in ALLOWED_ACTIONS:
-            action = "none"
-        blush = max(0.0, min(1.0, float(result.get("blush") or (0.55 if scene_mode == "hscene" or emotion in ("shy", "tender") else 0.0))))
+
+        raw_action = "none" if scene_mode == "hscene" else str(result.get("action") or "none").lower()
+        action = infer_action_from_turn(user_text, reply_text, raw_action, sanitized_perception, scene_mode)
+
+        # Record topics & events referenced in this reply for anti-repetition & sensory cooldown!
+        self.event_ledger.observe_reply_for_anti_repetition(soul["display_name"], reply_text)
+
+        blush = max(
+            0.0,
+            min(
+                1.0,
+                float(result.get("blush") or (0.55 if scene_mode == "hscene" or emotion in ("shy", "tender") else 0.0)),
+            ),
+        )
         choices = [] if scene_mode == "hscene" else [str(x)[:36] for x in (result.get("choices") or []) if str(x).strip()][:4]
 
         audio_id = ""
@@ -636,28 +1120,36 @@ class BridgeState:
             }
 
         weather = str((perception or {}).get("weather_desc") or "海风微拂")
-        feeling = str((perception or {}).get("self_feeling") or "状态不错")
-        session_events = (perception or {}).get("session_events") or []
+        session_events = [
+            str(x) for x in ((perception or {}).get("session_events") or [])
+            if not str(x).startswith("【对话自然度")
+        ]
 
         if user_text.startswith("[PROACTIVE:"):
+            if "witnessed_" in user_text:
+                return {"reply_text": "刚才在那边……我可都看见你和别的女孩子互动了哦？", "emotion": "shy", "blush": 0.35, "action": "none"}
+            if "self_finished_cooking" in user_text:
+                return {"reply_text": "我刚在厨房做完点吃的，要不要一起去尝尝呀？", "emotion": "happy", "blush": 0.15, "action": "invite_eat"}
+            if "shared_afterglow" in user_text:
+                return {"reply_text": "一看到你就会想起刚才亲近的时候……还有点害羞呢。", "emotion": "shy", "blush": 0.5, "action": "none"}
             if "real_late_night" in user_text:
                 return {"reply_text": "已经很晚啦，别熬太久哦，我随时陪着你。", "emotion": "tender", "blush": 0.15, "action": "none"}
             if "weather_change" in user_text:
-                return {"reply_text": "呀，突然下雨了！我们快找个屋檐避一避吧~", "emotion": "surprised", "blush": 0.1, "action": "search_break"}
+                return {"reply_text": "呀，突然下雨了！我们一起去屋檐下坐会儿避避雨吧~", "emotion": "surprised", "blush": 0.1, "action": "invite_break"}
             if "observed_player_action" in user_text:
-                return {"reply_text": "刚看你在旁边忙活半天啦，收获怎么样呀？", "emotion": "happy", "blush": 0.15, "action": "none"}
-            return {"reply_text": f"正好看到你过来啦，今天{weather[:8]}挺舒服的呢~", "emotion": "happy", "blush": 0.15, "action": "none"}
+                return {"reply_text": "刚看你在旁边忙活完啦，接下来想一起去哪转转？", "emotion": "happy", "blush": 0.15, "action": "none"}
+            return {"reply_text": "正好看到你过来啦，接下来想让我陪你做什么呀？", "emotion": "happy", "blush": 0.15, "action": "none"}
 
         if any(k in user_text for k in ("牵手", "约会散步")):
             return {
-                "reply_text": f"好呀，那就牵着你的手一起慢慢走吧，现在的海岛是{weather}呢。（离线回退模式）",
+                "reply_text": "好呀，那就牵着你的手一起慢慢散步吧~（离线回退模式）",
                 "emotion": "shy",
                 "blush": 0.35,
                 "action": "date_pair_walk",
             }
         if any(k in user_text for k in ("跟我走", "跟我来", "跟着我", "一起来", "一起走", "follow")):
             return {
-                "reply_text": f"嗯！我跟在你身边一起走，外面的天气正好是{weather}呢。（离线回退模式）",
+                "reply_text": "嗯！我跟在你身边一起走~（离线回退模式）",
                 "emotion": "happy",
                 "blush": 0.15,
                 "action": "follow_player",
@@ -671,38 +1163,38 @@ class BridgeState:
             }
         if any(k in user_text for k in ("做饭", "料理", "下厨")):
             return {
-                "reply_text": "好呀，我去看看料理台那边有什么食材，给你做点好吃的~（离线回退模式）",
+                "reply_text": "好呀，我去料理台给你做点好吃的~（离线回退模式）",
                 "emotion": "happy",
                 "blush": 0.1,
                 "action": "search_cook",
             }
-        if any(k in user_text for k in ("饿", "吃饭", "吃点")):
+        if any(k in user_text for k in ("吃饭", "去吃点")):
             return {
-                "reply_text": "说到这个我也觉得有点馋了，我去找点东西吃~（离线回退模式）",
+                "reply_text": "好呀，那我们一起去吃点东西吧~（离线回退模式）",
                 "emotion": "happy",
                 "blush": 0.1,
-                "action": "search_eat",
+                "action": "invite_eat",
             }
         if any(k in user_text for k in ("洗澡", "沐浴")):
             return {
-                "reply_text": "嗯，身上确实有点黏糊糊的，我去冲个澡再来找你~（离线回退模式）",
+                "reply_text": "好，我去冲个澡清爽一下再来找你~（离线回退模式）",
                 "emotion": "shy",
                 "blush": 0.25,
                 "action": "search_bath",
             }
         if any(k in user_text for k in ("睡觉", "睡一觉")):
             return {
-                "reply_text": f"我现在{feeling}，那我先去床上睡一会儿，晚安呀。（离线回退模式）",
+                "reply_text": "好呀，那去床上好好睡一觉，晚安~（离线回退模式）",
                 "emotion": "tender",
                 "blush": 0.15,
                 "action": "search_sleep",
             }
-        if any(k in user_text for k in ("休息", "累", "坐会儿")):
+        if any(k in user_text for k in ("休息", "坐会儿")):
             return {
-                "reply_text": f"我现在{feeling}，那我先找个地方坐下歇一会儿。（离线回退模式）",
+                "reply_text": "好呀，我们去那边坐下歇一会儿吧。（离线回退模式）",
                 "emotion": "tender",
                 "blush": 0.1,
-                "action": "search_break",
+                "action": "invite_break",
             }
         if any(k in user_text for k in ("自由活动", "不用跟", "别跟", "去忙吧")):
             return {
@@ -711,23 +1203,23 @@ class BridgeState:
                 "blush": 0.0,
                 "action": "stop_follow",
             }
-        if session_events and any(k in user_text for k in ("刚才", "刚刚", "做了什么", "发生了什么", "今天")):
-            recent = "；".join(str(x) for x in session_events[-3:])
+        if memories and PAST_QUERY_RE.search(user_text):
             return {
-                "reply_text": f"我记得呀，刚才在岛上：{recent}。（离线回退模式）",
-                "emotion": "happy",
-                "blush": 0.1,
+                "reply_text": f"我当然记得呀……{memories[0]}，现在想起来心里还是暖暖的。（离线回退模式）",
+                "emotion": "shy",
+                "blush": 0.55,
                 "action": "none",
             }
-        if memories and any(k in user_text for k in ("上次", "记得", "温泉", "约会", "之前", "昨天")):
+        if session_events and PAST_QUERY_RE.search(user_text):
+            recent = "；".join(str(x) for x in session_events[-2:])
             return {
-                "reply_text": f"当然记得呀……{memories[0]}，现在想起来还是觉得很温暖。（离线回退模式）",
-                "emotion": "shy",
-                "blush": 0.65,
+                "reply_text": f"我记得呢：{recent}。（离线回退模式）",
+                "emotion": "happy",
+                "blush": 0.15,
                 "action": "none",
             }
         return {
-            "reply_text": f"（{name}抬头看着你，当前为离线回退模式；连上 Spark 后自动切换完整模型）听到你说「{user_text[:40]}」啦，我现在{feeling}。",
+            "reply_text": f"（{name}温柔地看着你，当前为离线回退模式）听到你说「{user_text[:36]}」啦，想一起在{weather[:6]}的海岛做点什么吗？",
             "emotion": "tender" if soul.get("is_main_saya") else "neutral",
             "blush": 0.2 if soul.get("is_main_saya") else 0.05,
             "action": "none",
@@ -894,9 +1386,9 @@ def main() -> None:
     sync_thread.start()
 
     server = ThreadingHTTPServer((host, port), BridgeHTTPHandler)
-    print(f"[DearLink Local Bridge v1.0] Listening on http://{host}:{port}", flush=True)
-    print(f"[DearLink Local Bridge v1.0] Spark target: {STATE.spark_url('')}", flush=True)
-    print(f"[DearLink Local Bridge v1.0] Offline outbox: {OUTBOX_DIR}", flush=True)
+    print(f"[DearLink Local Bridge v4.0] Listening on http://{host}:{port}", flush=True)
+    print(f"[DearLink Local Bridge v4.0] Spark target: {STATE.spark_url('')}", flush=True)
+    print(f"[DearLink Local Bridge v4.0] Offline outbox: {OUTBOX_DIR}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

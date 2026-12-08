@@ -148,40 +148,86 @@ def _normalize_action(raw_action: str, scene_mode: str = "island") -> str:
     return act if act in ALLOWED_ACTIONS else "none"
 
 
-def _infer_agreed_action_if_omitted(user_msg: str, reply_text: str, current_action: str, scene_mode: str) -> str:
-    """When the player clearly asks for an in-game action and the character's reply
-    warmly agrees (not refusing/deferring), rescue an omitted `action="none"`."""
-    if scene_mode == "hscene" or current_action != "none":
-        return current_action
-    if not user_msg or not reply_text or REFUSAL_RE.search(reply_text):
+def _infer_agreed_action_if_omitted(
+    user_msg: str,
+    reply_text: str,
+    current_action: str,
+    scene_mode: str,
+    dist_player: float = 12.0,
+) -> str:
+    """Bidirectional dialogue-to-action inference (v4.0):
+    Maps BOTH player imperatives AND character self-declared desires in `reply_text`
+    into real actions, preferring co-interaction (`invite_eat` / `invite_break` / `invite_sleep`)
+    when Doctor is nearby."""
+    if scene_mode == "hscene":
+        return "none"
+    r = (reply_text or "").strip()
+    if current_action != "none":
+        if dist_player <= 20.0 and any(k in r for k in ("一起", "陪我", "我们去", "一块")):
+            if current_action == "search_eat":
+                return "invite_eat"
+            if current_action == "search_break":
+                return "invite_break"
+            if current_action == "search_sleep":
+                return "invite_sleep"
         return current_action
 
-    u = user_msg.strip()
-    if any(k in u for k in ("别跟", "不用跟", "自己去玩", "自由活动", "解散", "不用陪")):
-        return "stop_follow"
-    if any(k in u for k in ("牵手", "约会散步", "十指相扣")):
-        return "date_pair_walk"
-    if any(k in u for k in ("跟我走", "跟我来", "跟着我", "陪我走", "一起走", "带我去", "跟上")):
-        return "follow_player"
-    if any(k in u for k in ("陪我吃", "一起吃饭", "一块吃")):
-        return "invite_eat"
-    if any(k in u for k in ("陪我睡", "一起睡", "回房睡")):
-        return "invite_sleep"
-    if any(k in u for k in ("陪我坐", "一起休息", "坐会儿")):
-        return "invite_break"
-    if any(k in u for k in ("去做饭", "做顿饭", "下厨", "做点吃的", "去料理")):
+    if not r or REFUSAL_RE.search(r):
+        return current_action
+
+    u = (user_msg or "").strip()
+    if u:
+        if any(k in u for k in ("别跟", "不用跟", "自己去玩", "自由活动", "解散", "不用陪")):
+            return "stop_follow"
+        if any(k in u for k in ("牵手", "约会散步", "十指相扣")):
+            return "date_pair_walk"
+        if any(k in u for k in ("跟我走", "跟我来", "跟着我", "陪我走", "一起走", "带我去", "跟上")):
+            return "follow_player"
+        if any(k in u for k in ("陪我吃", "一起吃饭", "一块吃", "一起去吃")):
+            return "invite_eat"
+        if any(k in u for k in ("陪我睡", "一起睡", "回房睡", "一起休息")):
+            return "invite_sleep"
+        if any(k in u for k in ("陪我坐", "坐会儿", "一起歇")):
+            return "invite_break"
+        if any(k in u for k in ("去做饭", "做顿饭", "下厨", "做点吃的", "去料理")):
+            return "search_cook"
+        if any(k in u for k in ("去吃饭", "找点吃的", "去吃东西")):
+            return "search_eat"
+        if any(k in u for k in ("去喝水", "喝点东西", "喝杯")):
+            return "search_drink"
+        if any(k in u for k in ("去洗澡", "洗个澡", "泡个澡", "去沐浴")):
+            return "search_bath"
+        if any(k in u for k in ("去睡觉", "睡一觉", "上床休息")):
+            return "search_sleep"
+        if any(k in u for k in ("去休息", "歇会儿", "坐下歇")):
+            return "search_break"
+        if any(k in u for k in ("摸摸猫", "逗猫", "找小动物")):
+            return "pet_animal"
+
+    co_near = dist_player <= 20.0
+    if re.search(r"(?:一起|陪我|一块|我们)[^，。！？]{0,6}(?:去吃|吃饭|吃点|尝尝)", r):
+        return "invite_eat" if co_near else "search_eat"
+    if re.search(r"(?:一起|陪我|我们)[^，。！？]{0,6}(?:去坐|坐下|避雨|避避雨|歇会|歇一会|休息)", r) or "去那边坐" in r:
+        return "invite_break" if co_near else "search_break"
+    if re.search(r"(?:一起|陪我|我们)[^，。！？]{0,6}(?:回屋睡|回房睡|去睡|上床休息|回屋休息|回房休息)", r):
+        return "invite_sleep" if co_near else "search_sleep"
+    if re.search(r"牵(?:着你的)?手[^，。！？]{0,6}(?:走|散步|逛)", r):
+        return "date_pair_walk" if co_near else "none"
+    if re.search(r"(?:跟你|跟着你|陪你)[^，。！？]{0,5}(?:一起)?(?:走|去|逛|转)", r):
+        return "follow_player" if co_near else "approach_talk"
+    if re.search(r"(?:我去|先去|想去|给你)[^，。！？]{0,6}(?:做饭|下厨|料理台|做点吃的|做顿饭)", r):
         return "search_cook"
-    if any(k in u for k in ("去吃饭", "找点吃的", "去吃东西")):
-        return "search_eat"
-    if any(k in u for k in ("去喝水", "喝点东西", "喝杯")):
+    if re.search(r"(?:我去|先去|想去|去找)[^，。！？]{0,6}(?:吃饭|吃点|找点吃|吃的|填饱肚子|吃东西)", r):
+        return "invite_eat" if (co_near and ("一起" in r or "陪我" in r)) else "search_eat"
+    if re.search(r"(?:我去|先去|想去|去找)[^，。！？]{0,5}(?:喝口水|喝点水|喝水|找点喝)", r):
         return "search_drink"
-    if any(k in u for k in ("去洗澡", "洗个澡", "泡个澡", "去沐浴")):
+    if re.search(r"(?:我去|先去|想去)[^，。！？]{0,5}(?:洗个?澡|冲个?澡|泡个?澡|沐浴)", r):
         return "search_bath"
-    if any(k in u for k in ("去睡觉", "睡一觉", "上床休息")):
+    if re.search(r"(?:我去|先去|想去)[^，。！？]{0,5}(?:睡一?觉|睡一?会儿?|上床睡|床上躺)", r):
         return "search_sleep"
-    if any(k in u for k in ("去休息", "歇会儿", "坐下歇")):
-        return "search_break"
-    if any(k in u for k in ("摸摸猫", "逗猫", "找小动物")):
+    if re.search(r"(?:我去|先去|想去|找个?地方)[^，。！？]{0,5}(?:坐一?会儿?|歇一?会儿?|坐下歇)", r):
+        return "invite_break" if (co_near and "一起" in r) else "search_break"
+    if re.search(r"(?:我去|先去|想去)[^，。！？]{0,5}(?:摸摸|逗逗|找)[^，。！？]{0,4}(?:猫|小动物)", r):
         return "pet_animal"
     return current_action
 
@@ -812,12 +858,12 @@ class IslandDirectorRuntime:
                 f"- 你当前心事：{'；'.join((card.get('private_thoughts') or [])[-3:])}\n"
                 + (f"- {saya_mood}\n" if saya_mood else "")
                 + switch_guide
-                + "\n决策准则：\n"
-                "1. 若当前状态舒适无需改变，action 填 \"none\"。\n"
-                "2. 若肚子饿(hunger<45)：有厨房选 \"search_cook\"，否则选 \"search_eat\"（博士在身旁也可选 \"invite_eat\"）。\n"
-                "3. 若疲倦(stamina<35 或 tiredness>65)：夜晚且有床铺选 \"search_sleep\"，白天小憩或避雨选 \"search_break\"。\n"
-                "4. 若出汗(dirty>60)且有浴池选 \"search_bath\"；口渴选 \"search_drink\"；想逗小动物且有动物点选 \"pet_animal\"。\n"
-                "5. 若博士就在不远处(<=18m)且你想主动过去搭话或关心他刚才做的事，可选 \"approach_talk\" 并附上日常短句 `say`（8~26字，口语自然）。\n"
+                + "\n决策准则（优先结伴互动、不重复喊饿、不烦扰忙碌的博士）：\n"
+                "1. 若当前状态舒适无需改变，或博士正在专心钓鱼/建造/打开菜单(is_busy_focused=true)，action 填 \"none\" 且 `say` 填 \"\"。\n"
+                "2. 若确实明显肚子饿(hunger<=18)：当博士就在附近(<=18m)且空闲时，优先选 \"invite_eat\"（邀请博士一起吃）；博士在远处时才自己去 \"search_cook\" 或 \"search_eat\"。绝不要在 hunger>18 时喊饿！\n"
+                "3. 若确实疲倦(stamina<=18 或 tiredness>=82)：博士在附近优先选 \"invite_break\" / 深夜 \"invite_sleep\"；博士在远处才自己 \"search_break\" / \"search_sleep\"。\n"
+                "4. 若明显出汗(dirty>=80)且有浴池选 \"search_bath\"；想逗小动物且有动物点选 \"pet_animal\"。\n"
+                "5. 若博士在不远处(<=16m)刚忙完某件事、或有未提及的共同经历/目睹事件且近期没频繁打扰，可选 \"approach_talk\" 并附上一句结合具体事件的自然短句 `say`（8~26字，不要只聊天气或喊饿）。\n"
                 "6. 严禁选择附近不存在对应设施的动作；若博士距离 >18 米，`say` 必须填 \"\"。\n\n"
                 "只输出 JSON：\n"
                 '{"action":"none|approach_talk|search_cook|search_eat|search_drink|search_bath|search_sleep|search_break|wash_face|pet_animal|check_storage|gather_items|invite_eat|invite_break",'
@@ -1047,7 +1093,7 @@ def create_illusion_router(original_module, state_dir: Path, benchmark_voice: bo
         kb = mem_adapter._kb()
         return {
             "ok": True,
-            "bridge_version": "3.0.0",
+            "bridge_version": "4.0.0",
             "chat_port": chat_port,
             "chat_online": flags["chat"],
             "submodel_port": submodel_port,
@@ -1382,13 +1428,15 @@ def _build_prompt(
         )
     else:
         action_guide = (
-            "【行动自主权与动作代码】\n"
-            "说完这句话后你可以立刻执行真实动作！请结合『聊天内容/主动情境 + 你与博士的距离及博士刚做的事 + 自身饥困心情 + 附近设施』决定 `action`：\n"
-            "- \"none\"（原地继续交谈）、\"follow_player\"（跟随在博士身边同行）、\"date_pair_walk\"（牵手约会散步）、\"stop_follow\"（结束跟随自由活动）\n"
-            "- \"approach_talk\"（主动走近博士）、\"search_cook\"（去厨房料理台做饭）、\"search_eat\" / \"search_drink\"（去找吃的/喝的）\n"
-            "- \"invite_eat\" / \"invite_break\" / \"invite_sleep\"（主动拉博士一起吃饭/坐下休息/回房睡觉）\n"
-            "- \"search_bath\"（去洗澡）、\"search_sleep\"（去睡觉）、\"search_break\"（找座位小憩/避雨）、\"wash_face\"（洗漱）、\"pet_animal\"（逗小动物）、\"check_storage\" / \"gather_items\"\n"
-            "若答应了同行/做饭/洗澡/休息提议，务必填入对应动作代码！"
+            "【行动自主权、结伴优先与记忆呼应准则】\n"
+            "1. 仔细区分四类事件主语与时间戳（与博士共同经历 / 看到他人与博士互动 / 看到博士做的事 / 你自己做的事），自然结合高重要度共同经历（如先前的亲密缠绵、礼物、约定）或刚目睹的互动来聊天，严禁每轮只复读天气或喊肚子饿！\n"
+            "2. 作为陪伴博士的主控角色，当你想吃饭/休息/散步且博士就在身旁时，优先选择邀请博士一起做的结伴动作（\"invite_eat\" / \"invite_break\" / \"invite_sleep\" / \"follow_player\" / \"date_pair_walk\"），而不是总丢下博士独自跑开。\n"
+            "3. 说完这句话后你会立即打断原行为并执行 `action`：\n"
+            "- \"none\"（原地继续交谈）、\"follow_player\"（跟随博士同行）、\"date_pair_walk\"（牵手约会散步）、\"stop_follow\"（结束跟随自由活动）\n"
+            "- \"invite_eat\" / \"invite_break\" / \"invite_sleep\"（邀请博士一起吃饭/坐下休息/回房睡觉）\n"
+            "- \"approach_talk\"（走近博士）、\"search_cook\"（去料理台做饭）、\"search_eat\" / \"search_drink\"（自己去找吃的/喝的）\n"
+            "- \"search_bath\"（去洗澡）、\"search_sleep\"（去睡觉）、\"search_break\"（找座位小憩）、\"wash_face\"、\"pet_animal\"、\"check_storage\" / \"gather_items\"\n"
+            "只要你在台词中表达了要去做什么或答应了博士的提议，务必填入对应动作代码！"
         )
 
     return (
@@ -1415,6 +1463,9 @@ def _build_prompt(
 def _parse_reply(raw: str, *, user_msg: str, perception: dict, scene_mode: str = "island") -> dict:
     text = (raw or "").strip()
     facilities = (perception or {}).get("nearby_facilities") or []
+    p_state = (perception or {}).get("player_state") or {}
+    s_state = (perception or {}).get("self_state") or {}
+    dist_player = float(p_state.get("distance_m") or s_state.get("distance_to_player_m") or 12.0)
     match = re.search(r"\{[\s\S]*\}", text)
     if match:
         try:
@@ -1424,7 +1475,7 @@ def _parse_reply(raw: str, *, user_msg: str, perception: dict, scene_mode: str =
             reply_text = re.sub(r"\[(?:MOTION|MOOD_SAYA):[^\]]*\]", "", reply_text).strip()[:240]
             emotion = str(obj.get("emotion") or "neutral").lower()
             action = _normalize_action(obj.get("action"), scene_mode)
-            action = _infer_agreed_action_if_omitted(user_msg, reply_text, action, scene_mode)
+            action = _infer_agreed_action_if_omitted(user_msg, reply_text, action, scene_mode, dist_player)
             if action in FACILITY_REQUIREMENTS and facilities and not _check_facility_compatible(action, facilities):
                 # Graceful fallback if kitchen/bath/bed doesn't exist nearby
                 if action == "search_cook":
@@ -1453,7 +1504,7 @@ def _parse_reply(raw: str, *, user_msg: str, perception: dict, scene_mode: str =
 
     clean = re.sub(r"^```(?:json)?|```$", "", text).strip()
     clean = re.sub(r"\[(?:MOTION|MOOD_SAYA):[^\]]*\]", "", clean).strip()[:220]
-    fallback_act = _infer_agreed_action_if_omitted(user_msg, clean, "none", scene_mode)
+    fallback_act = _infer_agreed_action_if_omitted(user_msg, clean, "none", scene_mode, dist_player)
     return {
         "reply_text": clean or "……嗯，我在听呢。",
         "emotion": "shy" if scene_mode == "hscene" else "neutral",
