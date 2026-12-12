@@ -73,6 +73,9 @@ namespace DearLink.AI
         private static readonly List<IslandEventRecord> Entries = new List<IslandEventRecord>();
         private static readonly List<SpecialTopicHook> PendingHooks = new List<SpecialTopicHook>();
         private static readonly Dictionary<int, State.Type> LastAgentState = new Dictionary<int, State.Type>();
+        private static readonly Dictionary<int, int> LastAgentSickId = new Dictionary<int, int>();
+        private static readonly Dictionary<string, string> PendingPromisesByGirl = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, float> PendingPromiseExpiryByGirl = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, float> DedupWindow = new Dictionary<string, float>();
         private static Weather lastWeather = (Weather)(-1);
         private static string lastPlayerStateName = string.Empty;
@@ -86,10 +89,32 @@ namespace DearLink.AI
         internal static void ClearOnMapUnload()
         {
             LastAgentState.Clear();
+            LastAgentSickId.Clear();
+            PendingPromisesByGirl.Clear();
+            PendingPromiseExpiryByGirl.Clear();
             PendingHooks.Clear();
             lastWeather = (Weather)(-1);
             lastPlayerStateName = string.Empty;
             LastCompletedPlayerAction = string.Empty;
+        }
+
+        internal static string TryConsumePendingPromiseForGirl(string girlName)
+        {
+            if (string.IsNullOrEmpty(girlName))
+                return string.Empty;
+            string summary;
+            if (!PendingPromisesByGirl.TryGetValue(girlName, out summary) || string.IsNullOrEmpty(summary))
+                return string.Empty;
+            float exp;
+            if (PendingPromiseExpiryByGirl.TryGetValue(girlName, out exp) && Time.unscaledTime > exp)
+            {
+                PendingPromisesByGirl.Remove(girlName);
+                PendingPromiseExpiryByGirl.Remove(girlName);
+                return string.Empty;
+            }
+            PendingPromisesByGirl.Remove(girlName);
+            PendingPromiseExpiryByGirl.Remove(girlName);
+            return summary;
         }
 
         internal static void Tick()
@@ -205,8 +230,43 @@ namespace DearLink.AI
                                     300f);
                             }
                         }
+                        else if (cur == State.Type.Collapse)
+                        {
+                            RecordActorEvent(actor, "体力不支晕倒了", 60f, 0.85f, 60f);
+                        }
                     }
                     LastAgentState[kv.Key] = cur;
+
+                    // Track sickness onset & recovery (e.g. when Doctor gives medicine / cares for her!)
+                    int curSick = (actor.AgentData != null && actor.AgentData.SickState != null) ? actor.AgentData.SickState.ID : -1;
+                    int prevSick;
+                    if (LastAgentSickId.TryGetValue(kv.Key, out prevSick) && prevSick != curSick)
+                    {
+                        if (curSick > -1)
+                        {
+                            RecordActorEvent(actor, "身体有些不舒服生病了", 90f, 0.82f, 90f);
+                        }
+                        else if (prevSick > -1 && curSick <= -1)
+                        {
+                            bool nearDoc = player != null && Vector3.Distance(actor.Position, player.Position) <= 10f;
+                            if (nearDoc)
+                            {
+                                string evId = RecordSharedPlayerEvent(actor.CharaName, "在博士的照顾与喂药下身体恢复了健康", 0.92f, 150f);
+                                QueueSpecialTopicHook(
+                                    actor.CharaName,
+                                    "self_recovered_thanks",
+                                    "刚才多亏博士给你喂药照顾，你生病的身体已经好多了，见到博士请温柔感激地表达谢意",
+                                    evId,
+                                    0.90f,
+                                    600f);
+                            }
+                            else
+                            {
+                                RecordActorEvent(actor, "身体终于恢复健康了", 90f, 0.72f, 60f);
+                            }
+                        }
+                    }
+                    LastAgentSickId[kv.Key] = curSick;
                 }
             }
             catch
@@ -599,7 +659,23 @@ namespace DearLink.AI
             string rShort = Clip(replyText, 44);
             string actLabel = DescribeIntentChinese(action);
 
-            bool hasPromiseOrPlan = (!string.IsNullOrEmpty(userText) && ContainsAny(userText, new[] { "约定", "答应", "一会", "晚上", "明天", "喜欢", "爱你", "一起" }))
+            bool hasDeferredPromise = !string.IsNullOrEmpty(userText)
+                && !userText.StartsWith("[PROACTIVE")
+                && ContainsAny(userText, new[] { "等我忙完", "忙完后", "忙完之后", "钓完鱼", "做完饭", "待会一起", "一会儿一起", "晚点一起" })
+                && !ContainsAny(replyText ?? string.Empty, new[] { "不想", "不要", "改天", "拒绝" });
+            if (hasDeferredPromise && !string.IsNullOrEmpty(name))
+            {
+                PendingPromisesByGirl[name] = uShort;
+                PendingPromiseExpiryByGirl[name] = Time.unscaledTime + 2100f;
+            }
+            else if (!string.IsNullOrEmpty(action) && action != "none" && !string.IsNullOrEmpty(name))
+            {
+                PendingPromisesByGirl.Remove(name);
+                PendingPromiseExpiryByGirl.Remove(name);
+            }
+
+            bool hasPromiseOrPlan = hasDeferredPromise
+                || (!string.IsNullOrEmpty(userText) && ContainsAny(userText, new[] { "约定", "答应", "一会", "晚上", "明天", "喜欢", "爱你", "一起" }))
                 || (!string.IsNullOrEmpty(replyText) && ContainsAny(replyText, new[] { "一言为定", "答应你", "说好了", "陪你", "一起去" }));
 
             float importance = hasPromiseOrPlan ? 0.82f : (!string.IsNullOrEmpty(actLabel) ? 0.70f : 0.46f);
@@ -968,6 +1044,7 @@ namespace DearLink.AI
                 case "invite_eat": return "邀请博士一起去吃饭";
                 case "invite_break": return "邀请博士一起坐下休息";
                 case "invite_sleep": return "邀请博士一起回房休息";
+                case "invite_h": return "带着羞意走近博士准备亲密接触";
                 default: return string.Empty;
             }
         }
@@ -1029,7 +1106,7 @@ namespace DearLink.AI
             foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
             {
                 AgentActor a = kv.Value;
-                if (a != null && !string.IsNullOrEmpty(a.CharaName) && Vector3.Distance(center, a.Position) <= radius)
+                if (a != null && !string.IsNullOrEmpty(a.CharaName) && PerceptionAndArbiter.HasRealisticSightAwareness(a, center, radius))
                     targetSet.Add(a.CharaName);
             }
         }

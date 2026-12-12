@@ -17,6 +17,7 @@ namespace DearLink.AI
     {
         private static GameObject canvasObj;
         private static GameObject barPanel;
+        private static GameObject quickChipsContainer;
         private static GameObject hSubtitleBanner;
         private static Text hSubtitleText;
         private static InputField inputField;
@@ -25,6 +26,7 @@ namespace DearLink.AI
         private static Text targetLabel;
         private static Text statusHintLabel;
         private static Font uiFont;
+        private static readonly List<string> LatestDynamicChoices = new List<string>();
 
         private static AgentActor activeGirl;
         private static ChaControl activeCha;
@@ -94,6 +96,7 @@ namespace DearLink.AI
                 UnityEngine.Object.Destroy(canvasObj);
                 canvasObj = null;
                 barPanel = null;
+                quickChipsContainer = null;
                 hSubtitleBanner = null;
                 inputField = null;
                 sendButton = null;
@@ -275,6 +278,7 @@ namespace DearLink.AI
                 TouchDialogueActivity();
                 string speaker = string.IsNullOrEmpty(reply.SpeakerName) ? dispName : reply.SpeakerName;
                 IslandEventJournal.RecordDialogueExchange(girl, speaker, string.Empty, reply.ReplyText, reply.Action);
+                PerceptionAndArbiter.ApplyConversationalGameplayFeedback(girl, reply.Emotion, reply.Blush, reply.Action, false);
                 PresentReply(girl, speaker, reply.ReplyText, reply.Emotion, reply.Blush, clip, reply.Choices);
                 if (!string.IsNullOrEmpty(reply.Action) && reply.Action != "none")
                     PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText);
@@ -326,10 +330,11 @@ namespace DearLink.AI
             openedAtFrame = Time.frameCount;
 
             targetLabel.text = (sceneMode == "hscene" ? "耳畔私语「" : "对「") + activeDisplayName + "」说：";
-            statusHintLabel.text = "Enter 或点[发送]发出 ｜ Esc 关闭输入条 ｜ 按住 V 语音";
+            statusHintLabel.text = "Enter 或点[发送]发出 ｜ 上方快捷词一键互动 ｜ 按住 V 语音 ｜ Esc 关闭";
             if (!barPanel.activeSelf)
                 inputField.text = string.Empty;
             barPanel.SetActive(true);
+            RefreshQuickActionChips(girl, sceneMode, LatestDynamicChoices);
 
             FocusInputField();
 
@@ -390,7 +395,7 @@ namespace DearLink.AI
                 if (!ok)
                 {
                     pttRecording = false;
-                    DisplayAppropriateCaption(activeDisplayName, "（语音录制未启动：" + err + "，请确认已运行启动桥接脚本）", false, activeSceneMode == "hscene");
+                    DisplayAppropriateCaption(activeDisplayName, "（语音录制未启动：" + err + "，可按 F8 点[一键重连桥接]）", false, activeSceneMode == "hscene");
                 }
             });
         }
@@ -478,13 +483,15 @@ namespace DearLink.AI
             if (!reply.Ok || string.IsNullOrEmpty(reply.ReplyText))
             {
                 string err = string.IsNullOrEmpty(reply.Error) ? "未知错误" : reply.Error;
-                DisplayAppropriateCaption(dispName, "（未收到回复：" + err + "。请确认 启动桥接_start_bridge.bat 已开启）", false, mode == "hscene");
+                DisplayAppropriateCaption(dispName, "（未收到回复：" + err + "。可按 F8 打开面板点[一键重连/重启桥接]）", false, mode == "hscene");
                 return;
             }
 
             string speaker = string.IsNullOrEmpty(reply.SpeakerName) ? dispName : reply.SpeakerName;
             string effectiveUserText = !string.IsNullOrEmpty(reply.RecognizedText) ? reply.RecognizedText : userUtterance;
             IslandEventJournal.RecordDialogueExchange(girl, speaker, effectiveUserText, reply.ReplyText, reply.Action);
+            if (mode == "island" && girl != null)
+                PerceptionAndArbiter.ApplyConversationalGameplayFeedback(girl, reply.Emotion, reply.Blush, reply.Action, true);
 
             if (mode == "hscene")
             {
@@ -538,8 +545,28 @@ namespace DearLink.AI
                 }
             }
 
-            if (choices != null && choices.Count > 0 && PerceptionAndArbiter.IsMapReady())
-                PresentNativeChoices(girl, choices);
+            LatestDynamicChoices.Clear();
+            if (choices != null)
+            {
+                for (int i = 0; i < choices.Count && i < 4; i++)
+                {
+                    if (!string.IsNullOrEmpty(choices[i]))
+                        LatestDynamicChoices.Add(choices[i]);
+                }
+            }
+
+            if (IsBarOpen && activeSceneMode == "island")
+            {
+                RefreshQuickActionChips(girl ?? activeGirl, "island", LatestDynamicChoices);
+            }
+            else if (LatestDynamicChoices.Count > 0
+                     && PerceptionAndArbiter.IsMapReady()
+                     && Map.Instance.Player != null
+                     && Map.Instance.Player.CommCompanion == girl)
+            {
+                // Only touch native `ChoiceUI` when genuinely inside native `CommCompanion` mode!
+                PresentNativeChoices(girl, LatestDynamicChoices);
+            }
         }
 
         internal static void ShowAmbientCaptionAfterCommExit(string speakerName, string replyText)
@@ -713,6 +740,106 @@ namespace DearLink.AI
             }
         }
 
+        private static void RefreshQuickActionChips(AgentActor girl, string sceneMode, List<string> dynamicChoices)
+        {
+            if (quickChipsContainer == null)
+                return;
+
+            for (int i = quickChipsContainer.transform.childCount - 1; i >= 0; i--)
+                UnityEngine.Object.Destroy(quickChipsContainer.transform.GetChild(i).gameObject);
+
+            if (sceneMode == "hscene")
+            {
+                quickChipsContainer.SetActive(false);
+                return;
+            }
+
+            List<KeyValuePair<string, string>> chips = new List<KeyValuePair<string, string>>(4);
+            if (dynamicChoices != null && dynamicChoices.Count > 0)
+            {
+                for (int i = 0; i < dynamicChoices.Count && chips.Count < 3; i++)
+                {
+                    string c = dynamicChoices[i].Trim();
+                    if (!string.IsNullOrEmpty(c))
+                    {
+                        string shortLabel = c.Length > 11 ? (c.Substring(0, 10) + "…") : c;
+                        chips.Add(new KeyValuePair<string, string>("💬 " + shortLabel, c));
+                    }
+                }
+            }
+
+            bool isPaired = girl != null
+                && PerceptionAndArbiter.IsMapReady()
+                && Map.Instance.Player != null
+                && (Map.Instance.Player.Partner == girl || girl.Mode == AIProject.Definitions.Desire.ActionType.Date);
+            bool intimate = girl != null && PerceptionAndArbiter.IsIntimatePartner(girl);
+
+            if (isPaired)
+            {
+                if (chips.Count < 4) chips.Add(new KeyValuePair<string, string>("🍽 一起吃饭", "我们一起去吃点东西吧"));
+                if (chips.Count < 4) chips.Add(new KeyValuePair<string, string>("🛋 坐下歇会", "我们去那边坐下歇一会儿吧"));
+                if (chips.Count < 4) chips.Add(new KeyValuePair<string, string>("🌿 自由活动", "不用跟着我啦，你在附近自由活动吧"));
+                if (chips.Count < 4) chips.Add(new KeyValuePair<string, string>("✨ 聊聊刚才", "还记得我们刚才一起经历的事吗？"));
+            }
+            else
+            {
+                if (intimate && chips.Count < 4)
+                    chips.Add(new KeyValuePair<string, string>("🤝 牵手散步", "牵着我的手一起去散步走走吧"));
+                if (chips.Count < 4)
+                    chips.Add(new KeyValuePair<string, string>("👣 陪我同行", "跟我来，陪我一起去岛上转转吧"));
+                if (chips.Count < 4)
+                    chips.Add(new KeyValuePair<string, string>("🍽 一起吃饭", "要不要一起去吃点东西呀？"));
+                if (chips.Count < 4)
+                    chips.Add(new KeyValuePair<string, string>("💭 你在忙啥", "你现在在想什么、准备做什么呀？"));
+            }
+
+            quickChipsContainer.SetActive(chips.Count > 0);
+            float xOffset = 0f;
+            for (int i = 0; i < chips.Count && i < 4; i++)
+            {
+                string label = chips[i].Key;
+                string utter = chips[i].Value;
+                float btnW = Mathf.Clamp(26f + label.Length * 13.5f, 118f, 210f);
+                if (xOffset + btnW > 776f)
+                    break;
+
+                GameObject chipObj = new GameObject("QuickChip_" + i, typeof(RectTransform), typeof(Image), typeof(Button));
+                chipObj.transform.SetParent(quickChipsContainer.transform, false);
+                RectTransform crt = chipObj.GetComponent<RectTransform>();
+                crt.anchorMin = new Vector2(0f, 0f);
+                crt.anchorMax = new Vector2(0f, 1f);
+                crt.pivot = new Vector2(0f, 0.5f);
+                crt.anchoredPosition = new Vector2(xOffset, 0f);
+                crt.sizeDelta = new Vector2(btnW, 0f);
+                Image cImg = chipObj.GetComponent<Image>();
+                cImg.color = new Color32(42, 54, 72, 228);
+
+                GameObject cTxtObj = new GameObject("Text", typeof(RectTransform), typeof(Text));
+                cTxtObj.transform.SetParent(chipObj.transform, false);
+                RectTransform trt = cTxtObj.GetComponent<RectTransform>();
+                trt.anchorMin = Vector2.zero;
+                trt.anchorMax = Vector2.one;
+                trt.offsetMin = new Vector2(6f, 2f);
+                trt.offsetMax = new Vector2(-6f, -2f);
+                Text ct = cTxtObj.GetComponent<Text>();
+                ct.font = uiFont;
+                ct.fontSize = 13;
+                ct.color = new Color32(215, 234, 255, 255);
+                ct.alignment = TextAnchor.MiddleCenter;
+                ct.text = label;
+
+                Button btn = chipObj.GetComponent<Button>();
+                btn.targetGraphic = cImg;
+                btn.onClick.AddListener(() =>
+                {
+                    if (!waitingResponse)
+                        SubmitText(utter);
+                });
+
+                xOffset += btnW + 8f;
+            }
+        }
+
         private static Button CreateBarButton(Transform parent, string objName, string label, Color32 bgColor, Vector2 rightOffset, Vector2 size, UnityEngine.Events.UnityAction onClick)
         {
             GameObject btnObj = new GameObject(objName, typeof(RectTransform), typeof(Image), typeof(Button));
@@ -800,6 +927,16 @@ namespace DearLink.AI
             panelRt.sizeDelta = new Vector2(780f, 76f);
             Image bg = barPanel.GetComponent<Image>();
             bg.color = new Color32(22, 24, 30, 230);
+
+            quickChipsContainer = new GameObject("QuickChipsRow", typeof(RectTransform));
+            quickChipsContainer.transform.SetParent(barPanel.transform, false);
+            RectTransform qcRt = quickChipsContainer.GetComponent<RectTransform>();
+            qcRt.anchorMin = new Vector2(0f, 1f);
+            qcRt.anchorMax = new Vector2(1f, 1f);
+            qcRt.pivot = new Vector2(0f, 0f);
+            qcRt.anchoredPosition = new Vector2(2f, 6f);
+            qcRt.sizeDelta = new Vector2(-4f, 28f);
+            quickChipsContainer.SetActive(false);
 
             GameObject headerObj = new GameObject("TargetLabel", typeof(RectTransform), typeof(Text));
             headerObj.transform.SetParent(barPanel.transform, false);

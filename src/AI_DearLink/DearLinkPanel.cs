@@ -26,6 +26,7 @@ namespace DearLink.AI
         private static Button modelSwitchBtn;
         private static Button courtesyBtn;
         private static Button privacyBtn;
+        private static Button statFeedbackBtn;
         private static Transform rosterContainer;
         private static Font panelFont;
 
@@ -120,17 +121,19 @@ namespace DearLink.AI
                 return;
             if (!latestStatus.BridgeOnline)
             {
-                statusText.text = "桥接状态：<color=#ff8888>本机 Bridge 未启动</color>（请双击 启动桥接_start_bridge.bat）";
+                statusText.text = "桥接状态：<color=#ffaa77>本机 Bridge 未连接</color>（插件正在后台自动拉起，或点击下方[重连桥接]）";
                 return;
             }
             string sparkPart = latestStatus.SparkOnline
                 ? "<color=#88ee99>DGX Spark 在线</color>"
                 : "<color=#ffd27f>离线回退模式</color>";
             string focusName = PerceptionAndArbiter.GetActiveControlledGirlName();
+            string locPart = PerceptionAndArbiter.GetActiveGirlLocationShort();
             string voicePart = (latestStatus.AsrOnline ? "ASR:就绪 " : "") + (latestStatus.TtsOnline ? "TTS:就绪(防重叠)" : "TTS:未启");
             statusText.text = string.Format(
-                "桥接：{0} ｜ Saya本尊：{1} ｜ 当前主控：<color=#9ad8ff>{2}</color>\n{3} ｜ 待传记忆：{4}",
-                sparkPart, latestStatus.MainSayaName, focusName, voicePart, latestStatus.OutboxPending);
+                "桥接 v{0}：{1} ｜ Saya：{2} ｜ 主控：<color=#9ad8ff>{3}</color>\n{4} ｜ 场所：{5} ｜ 待传记忆：{6}",
+                string.IsNullOrEmpty(latestStatus.BridgeVersion) ? "5.0" : latestStatus.BridgeVersion,
+                sparkPart, latestStatus.MainSayaName, focusName, voicePart, locPart, latestStatus.OutboxPending);
         }
 
         private static void UpdateButtonsUI()
@@ -163,6 +166,11 @@ namespace DearLink.AI
                         ? "跨端记忆：完整互通"
                         : "跨端记忆：含蓄浪漫摘要";
                 privacyBtn.GetComponentInChildren<Text>().text = label;
+            }
+            if (statFeedbackBtn != null)
+            {
+                bool fb = DearLinkPlugin.EnableGameplayStatFeedbackEntry == null || DearLinkPlugin.EnableGameplayStatFeedbackEntry.Value;
+                statFeedbackBtn.GetComponentInChildren<Text>().text = fb ? "对话养成闭环：● 开启" : "对话养成闭环：○ 关闭";
             }
         }
 
@@ -290,10 +298,10 @@ namespace DearLink.AI
             rt.anchorMax = new Vector2(1f, 1f);
             rt.pivot = new Vector2(1f, 1f);
             rt.anchoredPosition = new Vector2(-24f, -76f);
-            rt.sizeDelta = new Vector2(480f, 476f);
+            rt.sizeDelta = new Vector2(480f, 508f);
             panelObj.GetComponent<Image>().color = new Color32(24, 27, 34, 240);
 
-            CreateLabel(panelObj.transform, "DearLink v4.0 联动与主控角色面板  (Ctrl+K 或 F8)", 16f, -8f, 412f, 24f, 15, TextAnchor.MiddleLeft, new Color32(245, 222, 170, 255));
+            CreateLabel(panelObj.transform, "DearLink v5.0 联动与主控角色面板  (Ctrl+K 或 F8)", 16f, -8f, 412f, 24f, 15, TextAnchor.MiddleLeft, new Color32(245, 222, 170, 255));
             CreateButton(panelObj.transform, "×", 438f, -8f, 28f, 22f, () =>
             {
                 NativeDialogueUI.MarkEscapeSuppressed();
@@ -334,15 +342,39 @@ namespace DearLink.AI
                 }
             });
 
-            privacyBtn = CreateButton(panelObj.transform, "跨端记忆：含蓄浪漫摘要", 16f, -148f, 276f, 26f, CyclePrivacyMode);
-            CreateButton(panelObj.transform, "急停释放AI租约", 302f, -148f, 162f, 26f, () =>
+            privacyBtn = CreateButton(panelObj.transform, "跨端记忆：含蓄浪漫摘要", 16f, -148f, 218f, 26f, CyclePrivacyMode);
+            statFeedbackBtn = CreateButton(panelObj.transform, "对话养成闭环：● 开启", 246f, -148f, 218f, 26f, () =>
+            {
+                if (DearLinkPlugin.EnableGameplayStatFeedbackEntry != null)
+                {
+                    DearLinkPlugin.EnableGameplayStatFeedbackEntry.Value = !DearLinkPlugin.EnableGameplayStatFeedbackEntry.Value;
+                    UpdateButtonsUI();
+                }
+            });
+
+            CreateButton(panelObj.transform, "一键重连/重启桥接", 16f, -180f, 218f, 26f, () =>
+            {
+                if (statusText != null)
+                    statusText.text = "正在后台静默拉起/热重启本机 Bridge v5.0…";
+                BridgeClient.EnsureBridgeOnlineAsync(true, snap =>
+                {
+                    latestStatus = snap ?? new BridgeStatusSnapshot();
+                    UpdateStatusHeader();
+                    UpdateButtonsUI();
+                    MapUIContainer.AddNotify(latestStatus.BridgeOnline
+                        ? "[DearLink] 本机桥接已就绪 (v" + latestStatus.BridgeVersion + ")"
+                        : "[DearLink] 本机桥接未能启动，请检查 Python 环境。");
+                });
+            });
+
+            CreateButton(panelObj.transform, "急停释放AI租约", 246f, -180f, 218f, 26f, () =>
             {
                 PerceptionAndArbiter.ReleaseAllLeases(true);
                 MapUIContainer.AddNotify("[DearLink] 已释放所有 AI 租约，恢复纯原版行为树。");
                 RebuildRosterRows();
             });
 
-            CreateLabel(panelObj.transform, "在场少女（单主控模式：其余少女自动处于轻微控制/礼让防打扰模式）：", 16f, -182f, 448f, 22f, 12, TextAnchor.MiddleLeft, new Color32(180, 190, 210, 240));
+            CreateLabel(panelObj.transform, "在场少女（单主控模式：其余少女自动处于轻微控制/礼让防打扰模式）：", 16f, -214f, 448f, 22f, 12, TextAnchor.MiddleLeft, new Color32(180, 190, 210, 240));
 
             GameObject rosterObj = new GameObject("Roster", typeof(RectTransform));
             rosterObj.transform.SetParent(panelObj.transform, false);
@@ -350,7 +382,7 @@ namespace DearLink.AI
             rRt.anchorMin = new Vector2(0f, 1f);
             rRt.anchorMax = new Vector2(0f, 1f);
             rRt.pivot = new Vector2(0f, 1f);
-            rRt.anchoredPosition = new Vector2(14f, -208f);
+            rRt.anchoredPosition = new Vector2(14f, -240f);
             rRt.sizeDelta = new Vector2(452f, 250f);
             rosterContainer = rosterObj.transform;
 

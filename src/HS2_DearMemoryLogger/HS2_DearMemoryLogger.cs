@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -22,10 +23,11 @@ namespace DearLink.HS2
     {
         public const string PluginGuid = "local.dear.hs2memorylogger";
         public const string PluginName = "HS2 Dear Memory Logger";
-        public const string PluginVersion = "0.1.0";
+        public const string PluginVersion = "0.2.0";
 
         internal static ManualLogSource Log;
         internal static ConfigEntry<bool> EnabledEntry;
+        internal static ConfigEntry<bool> AutoStartBridgeEntry;
         internal static ConfigEntry<string> BridgeUrlEntry;
         internal static ConfigEntry<int> MinDurationSecondsEntry;
 
@@ -36,6 +38,8 @@ namespace DearLink.HS2
             Log = Logger;
             EnabledEntry = Config.Bind("General", "Enabled", true,
                 "自动识别与 AI-Syoujyo 互通的绑定角色卡，并在结束互动时将场景与氛围记忆写入 Dear 离线信箱/桥接器。");
+            AutoStartBridgeEntry = Config.Bind("General", "AutoStartLocalBridge", true,
+                "进入 HS2 互动时若本机桥接未运行，自动在后台无窗静默拉起 local_bridge.py 即时同步记忆。");
             BridgeUrlEntry = Config.Bind("General", "BridgeUrl", "http://127.0.0.1:18765",
                 "本机 DearLink Local Bridge 地址（仅限 127.0.0.1 回环；未启动时自动直写本地离线信箱）。");
             MinDurationSecondsEntry = Config.Bind("General", "MinDurationSeconds", 20,
@@ -129,6 +133,7 @@ namespace DearLink.HS2
         private static readonly List<ParticipantRecord> participants = new List<ParticipantRecord>();
 
         private static string dearLinkRoot;
+        private static string bridgeScriptPath;
         private static string outboxDir;
         private static string soulsConfigPath;
         private static string discoveredSoulsPath;
@@ -141,6 +146,7 @@ namespace DearLink.HS2
                 string gameRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
                 string illusionRoot = Directory.GetParent(gameRoot).FullName;
                 dearLinkRoot = Path.Combine(illusionRoot, "DearLink");
+                bridgeScriptPath = Path.Combine(Path.Combine(dearLinkRoot, "bridge"), "local_bridge.py");
                 outboxDir = Path.Combine(Path.Combine(dearLinkRoot, "data"), "outbox");
                 soulsConfigPath = Path.Combine(Path.Combine(dearLinkRoot, "config"), "souls.json");
                 discoveredSoulsPath = Path.Combine(Path.Combine(dearLinkRoot, "data"), "discovered_souls.json");
@@ -149,6 +155,56 @@ namespace DearLink.HS2
             {
                 HS2DearMemoryLogger.Log.LogWarning("Path init warning: " + ex.Message);
             }
+        }
+
+        private static void EnsureSilentBridgeDaemonAsync()
+        {
+            if (HS2DearMemoryLogger.AutoStartBridgeEntry != null && !HS2DearMemoryLogger.AutoStartBridgeEntry.Value)
+                return;
+            if (string.IsNullOrEmpty(bridgeScriptPath) || !File.Exists(bridgeScriptPath))
+                return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    HttpWebRequest probe = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:18765/status");
+                    probe.Method = "GET";
+                    probe.Proxy = null;
+                    probe.Timeout = 900;
+                    using (HttpWebResponse r = (HttpWebResponse)probe.GetResponse())
+                    {
+                        if (r.StatusCode == HttpStatusCode.OK)
+                            return;
+                    }
+                }
+                catch
+                {
+                }
+                try
+                {
+                    string pyExe = "pythonw.exe";
+                    string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+                    string[] dirs = pathEnv.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 0; i < dirs.Length; i++)
+                    {
+                        string cand = Path.Combine(dirs[i].Trim().Trim('"'), "pythonw.exe");
+                        if (File.Exists(cand)) { pyExe = cand; break; }
+                    }
+                    ProcessStartInfo psi = new ProcessStartInfo
+                    {
+                        FileName = pyExe,
+                        Arguments = "\"" + bridgeScriptPath + "\"",
+                        WorkingDirectory = Path.GetDirectoryName(bridgeScriptPath),
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    };
+                    Process.Start(psi);
+                }
+                catch
+                {
+                }
+            });
         }
 
         internal static void BeginSession(HScene scene)
@@ -175,6 +231,7 @@ namespace DearLink.HS2
                 HS2DearMemoryLogger.Log.LogInfo(
                     string.Format("[DearMemory] Session started at '{0}' (map #{1}) with {2} character(s).",
                         mapName, mapId, participants.Count));
+                EnsureSilentBridgeDaemonAsync();
             }
         }
 

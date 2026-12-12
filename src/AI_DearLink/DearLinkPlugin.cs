@@ -14,10 +14,12 @@ namespace DearLink.AI
     {
         public const string PluginGuid = "local.dear.ailink";
         public const string PluginName = "AI1116 Dear Link";
-        public const string PluginVersion = "4.0.0";
+        public const string PluginVersion = "5.0.0";
 
         internal static ManualLogSource Log;
         internal static ConfigEntry<bool> EnabledEntry;
+        internal static ConfigEntry<bool> AutoStartLocalBridgeEntry;
+        internal static ConfigEntry<bool> EnableGameplayStatFeedbackEntry;
         internal static ConfigEntry<bool> AutonomousBehaviorEntry;
         internal static ConfigEntry<bool> AutoOpenOnContactEntry;
         internal static ConfigEntry<bool> EnableProactiveSpeechEntry;
@@ -41,6 +43,10 @@ namespace DearLink.AI
             Log = Logger;
             EnabledEntry = Config.Bind("General", "Enabled", true,
                 "启用 DearLink 游戏对话与角色联动总开关。关闭后不拦截任何菜单、语音或行为。");
+            AutoStartLocalBridgeEntry = Config.Bind("General", "AutoStartLocalBridge", true,
+                "零前置步骤自启动：打开游戏时若检测到本机 127.0.0.1:18765 桥接未启动或版本较旧，自动在后台无窗静默拉起 local_bridge.py。");
+            EnableGameplayStatFeedbackEntry = Config.Bind("Gameplay", "EnableConversationalStatFeedback", true,
+                "双向游戏性闭环：允许自由对话中的情绪共鸣与结伴互动自然反哺角色游戏内的心情(Mood)、好感(Favor)与特质(信赖/社交/色气)。");
             AutonomousBehaviorEntry = Config.Bind("General", "AutonomousBehavior", true,
                 "允许当前主控 AI 角色根据自身状态、环境与想法自主做出合理行动与互动决策。");
             AutoOpenOnContactEntry = Config.Bind("General", "AutoOpenOnContact", true,
@@ -76,6 +82,8 @@ namespace DearLink.AI
                 "一键急停释放所有 AI 行为租约并恢复纯原版行为树（默认 LeftCtrl + Backspace）。");
 
             BridgeClient.InitializePaths();
+            if (EnabledEntry.Value && AutoStartLocalBridgeEntry.Value)
+                BridgeClient.EnsureBridgeOnlineAsync(false);
             harmony = new Harmony(PluginGuid);
             int patchedCount = 0;
             Type[] allTypes = typeof(DearLinkPlugin).Assembly.GetTypes();

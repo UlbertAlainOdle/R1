@@ -70,6 +70,7 @@ ALLOWED_ACTIONS = {
     "invite_eat",
     "invite_break",
     "invite_sleep",
+    "invite_h",
 }
 
 ACTION_ALIASES = {
@@ -98,6 +99,8 @@ ACTION_ALIASES = {
     "storage": "check_storage",
     "chest": "check_storage",
     "gather": "gather_items",
+    "approach_h": "invite_h",
+    "intimate": "invite_h",
 }
 
 FACILITY_REQUIREMENTS = {
@@ -121,7 +124,14 @@ EMOTION_TO_DEAR_MOTION = {
     "neutral": "neutral",
 }
 
-REFUSAL_RE = re.compile(r"不想|不要|先不|待会再|等会再|改天|太累|没空|拒绝|算了|自己去")
+REFUSAL_RE = re.compile(
+    r"不想(?!拒绝)|不要|先不|待会再|等会再|改天|太累|没空|(?<!怎么)(?<!没法)(?<!无法)(?<!不想)(?<!不会)拒绝|算了|自己去|还太早|不太好吧"
+)
+DEFERRED_PROMISE_RE = re.compile(
+    r"(?:等我?忙完|忙完之?后|钓完鱼|做完饭|盖完房|待会儿?|一会儿?|晚一?点)[^，。！？]{0,10}"
+    r"(?:一起|陪你|陪我|再去|去吃|吃饭|散步|走走|休息|泡澡|洗澡|睡觉|去海边)"
+)
+INTIMATE_REQUEST_RE = re.compile(r"亲热|想要你|抱紧你亲|做爱|羞羞的事|深入亲近|回床上亲热|交合|缠绵一下")
 
 
 def _atomic_write_json(path: Path, data) -> None:
@@ -176,9 +186,13 @@ def _infer_agreed_action_if_omitted(
         return current_action
 
     u = (user_msg or "").strip()
+    if u and DEFERRED_PROMISE_RE.search(u) and current_action != "stop_follow":
+        return "none"
     if u:
         if any(k in u for k in ("别跟", "不用跟", "自己去玩", "自由活动", "解散", "不用陪")):
             return "stop_follow"
+        if dist_player <= 16.0 and INTIMATE_REQUEST_RE.search(u):
+            return "invite_h"
         if any(k in u for k in ("牵手", "约会散步", "十指相扣")):
             return "date_pair_walk"
         if any(k in u for k in ("跟我走", "跟我来", "跟着我", "陪我走", "一起走", "带我去", "跟上")):

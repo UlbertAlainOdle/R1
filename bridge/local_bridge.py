@@ -1,21 +1,22 @@
-"""Illusion Local Bridge Daemon v4.0 (AI-Syoujyo + HoneySelect 2 <-> DGX Spark Dear).
+"""Illusion Local Bridge Daemon v5.0 (AI-Syoujyo + HoneySelect 2 <-> DGX Spark Dear).
 
 Listens strictly on 127.0.0.1:18765 so Unity 2018 (.NET 4.x) plugins communicate
 over fast, zero-TLS local HTTP JSON + WAV endpoints while this daemon handles:
+- Zero-manual-step headless auto-start (`pythonw.exe` safe logging + singleton hot-upgrade)
 - Tailscale HTTPS communication with DGX Spark (`--noproxy` safe for `.ts.net`)
 - Windows 16kHz mono PCM16 Push-to-Talk microphone capture -> Spark `:18103` ASR
 - Spark `:18104` Qwen3-TTS 24kHz s16le PCM -> standard WAV cache for `VoiceCoordinator`
 - Live in-game character card soul binding (`POST /souls/bind_main`) + cross-game resolution
-- Bidirectional dialogue -> action inference (both player requests AND character self-declared desires,
-  with co-interaction priority when Doctor is nearby!)
+- Relationship-gated bidirectional dialogue -> action inference (co-interactions + consensual romance)
+- Landmark & indoor/outdoor shelter awareness + short-term promise tracking (zero-Spark-redeploy compatible!)
 - Four-category timestamped event memory ledger with dynamic salience & anti-repetition tracking
-  (100% compatible with existing Spark v3.0 endpoints without requiring Spark redeployment!)
 - Physiological sensory-adaptation cooldowns (eliminating repetitive hunger/status complaining)
 - Durable offline episode outbox (`data/outbox/*.json`) for HoneySelect 2 & AI-Syoujyo
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -24,6 +25,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -32,6 +34,8 @@ import uuid
 import wave
 
 from mic_recorder import WinMMRecorder
+
+BRIDGE_VERSION = "5.0.0"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_DIR = ROOT_DIR / "config"
@@ -60,6 +64,7 @@ ALLOWED_ACTIONS = {
     "invite_eat",
     "invite_break",
     "invite_sleep",
+    "invite_h",
 }
 
 ACTION_ALIASES = {
@@ -88,6 +93,8 @@ ACTION_ALIASES = {
     "storage": "check_storage",
     "chest": "check_storage",
     "gather": "gather_items",
+    "approach_h": "invite_h",
+    "intimate": "invite_h",
 }
 
 FACILITY_REQUIREMENTS = {
@@ -123,11 +130,18 @@ PERSONALITY_LABELS = {
     9: "直爽豪迈",
 }
 
-REFUSAL_RE = re.compile(r"不想|不要|先不|待会再|等会再|改天|太累|没空|拒绝|算了|不用了")
-PAST_QUERY_RE = re.compile(r"刚才|刚刚|之前|上次|记得|昨天|前天|亲密|缠绵|舒服|礼物|牵手|约会|做了什么|发生")
+REFUSAL_RE = re.compile(
+    r"不想(?!拒绝)|不要|先不|待会再|等会再|改天|太累|没空|(?<!怎么)(?<!没法)(?<!无法)(?<!不想)(?<!不会)拒绝|算了|不用了|还太早|不太好吧"
+)
+PAST_QUERY_RE = re.compile(r"刚才|刚刚|之前|上次|记得|昨天|前天|亲密|缠绵|舒服|礼物|牵手|约会|约定|答应|做了什么|发生")
 HUNGER_TALK_RE = re.compile(r"饿|肚子|吃饭|吃点|填饱|食物")
 TIRED_TALK_RE = re.compile(r"好累|疲倦|犯困|想睡")
 BATH_TALK_RE = re.compile(r"出汗|洗澡|沐浴|泡澡|黏糊")
+DEFERRED_PROMISE_RE = re.compile(
+    r"(?:等我?忙完|忙完之?后|钓完鱼|做完饭|盖完房|待会儿?|一会儿?|晚一?点)[^，。！？]{0,10}"
+    r"(?:一起|陪你|陪我|再去|去吃|吃饭|散步|走走|休息|泡澡|洗澡|睡觉|去海边)"
+)
+INTIMATE_REQUEST_RE = re.compile(r"亲热|想要你|抱紧你亲|做爱|羞羞的事|深入亲近|回床上亲热|交合|缠绵一下")
 
 CATEGORY_DISPLAY = {
     "SHARED": "与博士共同经历",
@@ -185,19 +199,50 @@ def degrade_missing_facility_action(action: str, nearby_facilities: list, dist_p
     return "none"
 
 
+def enforce_relationship_plausibility(
+    action: str,
+    is_main_saya: bool,
+    self_state: dict | None,
+    is_autonomous: bool = False,
+) -> str:
+    """Gates intimate or lovers-only actions against actual relationship stage (`phase` & `favor`)
+    so newly met NPC girls (`phase == 0`) behave with believable boundaries while bound Saya or
+    high-affection lovers (`phase >= 2` / `favor >= 50`) unlock full romantic co-interactions!
+    """
+    if action in ("none", ""):
+        return "none"
+    st = self_state or {}
+    phase = int(st.get("phase") or 0)
+    favor = int(st.get("favor") or 0)
+    is_intimate_partner = is_main_saya or phase >= 2 or favor >= 50
+
+    if action == "invite_h":
+        # Never allow autonomous background roam to trigger H unsolicited; require dialogue consent + relationship!
+        if is_autonomous or not is_intimate_partner:
+            return "none"
+        return "invite_h"
+
+    if not is_intimate_partner and phase == 0 and favor < 45:
+        if action == "invite_sleep":
+            return "search_sleep"
+        if action == "date_pair_walk":
+            return "follow_player"
+    return action
+
+
 def infer_action_from_turn(
     user_msg: str,
     reply_text: str,
     current_action: str,
     perception: dict | None,
     scene_mode: str = "island",
+    is_main_saya: bool = False,
 ) -> str:
-    """Bidirectional dialogue-to-action inference (v4.0):
+    """Bidirectional dialogue-to-action inference (v5.0):
     1. Preserves & co-interaction-upgrades valid LLM actions (e.g. upgrading solo `search_eat` to
        `invite_eat` if she explicitly invited Doctor in `reply_text` while nearby).
     2. Rescues `action="none"` BOTH when the player asked for an action AND when the character
-       herself declared what she wants/plans to do in `reply_text` (e.g. '我想去吃点东西', '我们一起去吃饭吧',
-       '我去洗个澡', '我陪你一起走')!
+       herself declared what she wants/plans to do in `reply_text`, with relationship-stage gating!
     """
     if scene_mode == "hscene":
         return "none"
@@ -215,6 +260,10 @@ def infer_action_from_turn(
     r = (reply_text or "").strip()
     u = "" if (user_msg or "").startswith("[PROACTIVE") else (user_msg or "").strip()
 
+    # Do not trigger immediate movement if this turn is explicitly a deferred "after I finish X" promise!
+    if u and DEFERRED_PROMISE_RE.search(u) and act != "stop_follow":
+        return "none"
+
     # Co-interaction upgrade when model picked solo eat/rest/sleep while inviting Doctor nearby
     if act != "none":
         if dist_player <= 20.0 and any(k in r for k in ("一起", "陪我", "我们去", "一块")):
@@ -224,6 +273,7 @@ def infer_action_from_turn(
                 act = "invite_break"
             elif act == "search_sleep":
                 act = "invite_sleep"
+        act = enforce_relationship_plausibility(act, is_main_saya, s_state, is_autonomous=False)
         return degrade_missing_facility_action(act, facilities, dist_player)
 
     if not r or REFUSAL_RE.search(r):
@@ -235,6 +285,8 @@ def infer_action_from_turn(
     if u:
         if any(k in u for k in ("别跟", "不用跟", "自己去玩", "自由活动", "解散", "不用陪")):
             inferred = "stop_follow"
+        elif dist_player <= 16.0 and INTIMATE_REQUEST_RE.search(u):
+            inferred = "invite_h"
         elif any(k in u for k in ("牵手", "约会散步", "十指相扣")):
             inferred = "date_pair_walk"
         elif any(k in u for k in ("跟我走", "跟我来", "跟着我", "陪我走", "一起走", "带我去", "跟上")):
@@ -290,6 +342,7 @@ def infer_action_from_turn(
 
     if inferred == "none":
         return "none"
+    inferred = enforce_relationship_plausibility(inferred, is_main_saya, s_state, is_autonomous=False)
     return degrade_missing_facility_action(inferred, facilities, dist_player)
 
 
@@ -305,6 +358,7 @@ class DynamicEventMemoryLedger:
         self.lock = threading.RLock()
         self.records: dict[str, dict] = self._load()
         self.topic_cooldowns: dict[str, float] = {}  # e.g. {"hunger": ts, "tired": ts, "bath": ts}
+        self.active_promises: dict[str, dict] = {}  # girl_cf -> {"summary": str, "action": str, "expires": ts}
 
     def _load(self) -> dict[str, dict]:
         if not self.path.is_file():
@@ -389,6 +443,36 @@ class DynamicEventMemoryLedger:
         with self.lock:
             last = self.topic_cooldowns.get(kind, 0.0)
             return (time.time() - last) < cooldown_sec
+
+    def track_turn_promises(self, girl_name: str, user_text: str, reply_text: str, executed_action: str) -> None:
+        key = (girl_name or "saya").casefold()
+        u = (user_text or "").strip()
+        r = (reply_text or "").strip()
+        now = time.time()
+        with self.lock:
+            # Clear fulfilled promise if the corresponding co-action just fired!
+            cur = self.active_promises.get(key)
+            if cur and (
+                now >= float(cur.get("expires") or 0)
+                or (executed_action != "none" and executed_action == cur.get("target_action"))
+            ):
+                self.active_promises.pop(key, None)
+
+            if u and not u.startswith("[PROACTIVE") and not REFUSAL_RE.search(r):
+                if DEFERRED_PROMISE_RE.search(u) or DEFERRED_PROMISE_RE.search(r):
+                    combined = f"{u} {r}"
+                    target_act = (
+                        "invite_eat" if any(k in combined for k in ("吃", "饭", "料理"))
+                        else "date_pair_walk" if any(k in combined for k in ("牵手", "海边", "散步", "走走"))
+                        else "invite_sleep" if any(k in combined for k in ("睡", "回房"))
+                        else "invite_break"
+                    )
+                    self.active_promises[key] = {
+                        "summary": f"刚才与博士约定好：「{u[:34]}」（她也欣然答应了）",
+                        "target_action": target_act,
+                        "created": now,
+                        "expires": now + 2100.0,  # 35 min TTL
+                    }
 
     def observe_reply_for_anti_repetition(self, girl_name: str, reply_text: str) -> None:
         text = (reply_text or "").strip()
@@ -493,10 +577,15 @@ class DynamicEventMemoryLedger:
                 merged.append(s)
 
         merged = merged[-10:]
+        with self.lock:
+            prom = self.active_promises.get((girl_name or "saya").casefold())
+            if prom and now < float(prom.get("expires") or 0):
+                age_m = max(1, int(round((now - float(prom.get("created") or now)) / 60.0)))
+                merged.append(f"【★待兑现的近期约定（{age_m}分钟前）】{prom['summary']}")
         merged.extend(directive_lines[:1])
         merged.append(
             "【对话自然度与记忆运用准则】请明确区分上方四类事件主语（你自己做的事 / 看到博士做的事 / 看到他人与博士互动 / 与博士共同经历）及时间远近；"
-            "优先自然呼应高重要度共同经历（如先前的亲密缠绵、礼物、约定）或刚目睹的互动，严禁每轮只机械复读当前天气或喊肚子饿！"
+            "优先自然呼应高重要度共同经历（如先前的亲密缠绵、礼物、待兑现约定）或刚目睹的互动，严禁每轮只机械复读当前天气或喊肚子饿！"
         )
         return merged[-12:]
 
@@ -703,7 +792,7 @@ class BridgeState:
             caps = dict(self.spark_capabilities) if spark_ok else {}
             return {
                 "ok": True,
-                "bridge_version": "4.0.0",
+                "bridge_version": BRIDGE_VERSION,
                 "bridge_online": True,
                 "spark_online": spark_ok,
                 "spark_last_error": self.spark_last_error,
@@ -872,6 +961,14 @@ class BridgeState:
         if self.event_ledger.is_feeling_on_cooldown("hunger") and HUNGER_TALK_RE.search(feeling):
             feeling = "身体状态平稳，注意力放在与博士的互动交流上"
             s_state["body_condition"] = feeling
+
+        location_desc = str(perc.get("location_desc") or "").strip()
+        if location_desc:
+            s_state["current_location"] = location_desc
+            w_desc = str(perc.get("weather_desc") or "").strip()
+            if location_desc not in w_desc:
+                perc["weather_desc"] = f"所在场所：{location_desc}｜{w_desc}" if w_desc else f"所在场所：{location_desc}"
+
         perc["self_feeling"] = feeling
         perc["self_state"] = s_state
 
@@ -943,6 +1040,13 @@ class BridgeState:
                         is_saya_cmd = cmd.get("persona_id") == "saya" or (
                             str(cmd.get("speaker_name") or "").casefold() == main_name.casefold()
                         )
+                        act = enforce_relationship_plausibility(
+                            act,
+                            bool(is_saya_cmd),
+                            (snapshot.get("self_state") if isinstance(snapshot, dict) else None),
+                            is_autonomous=True,
+                        )
+                        cmd["action"] = act
                         if say_txt and is_saya_cmd and self.config.get("enable_tts_for_main_saya", True):
                             aid = self._try_synthesize_tts(say_txt, str(cmd.get("emotion") or "neutral"))
                             if aid:
@@ -1031,10 +1135,18 @@ class BridgeState:
             emotion = "neutral"
 
         raw_action = "none" if scene_mode == "hscene" else str(result.get("action") or "none").lower()
-        action = infer_action_from_turn(user_text, reply_text, raw_action, sanitized_perception, scene_mode)
+        action = infer_action_from_turn(
+            user_text,
+            reply_text,
+            raw_action,
+            sanitized_perception,
+            scene_mode,
+            is_main_saya=bool(soul.get("is_main_saya")),
+        )
 
-        # Record topics & events referenced in this reply for anti-repetition & sensory cooldown!
+        # Record topics, promises & events referenced in this reply for anti-repetition & follow-through!
         self.event_ledger.observe_reply_for_anti_repetition(soul["display_name"], reply_text)
+        self.event_ledger.track_turn_promises(soul["display_name"], user_text, reply_text, action)
 
         blush = max(
             0.0,
@@ -1203,6 +1315,15 @@ class BridgeState:
                 "blush": 0.0,
                 "action": "stop_follow",
             }
+        if INTIMATE_REQUEST_RE.search(user_text) and (
+            soul.get("is_main_saya") or int(((perception or {}).get("self_state") or {}).get("phase") or 0) >= 2
+        ):
+            return {
+                "reply_text": "唔……你都这么直接说了，我怎么拒绝得了嘛……过来吧。（离线回退模式）",
+                "emotion": "shy",
+                "blush": 0.78,
+                "action": "invite_h",
+            }
         if memories and PAST_QUERY_RE.search(user_text):
             return {
                 "reply_text": f"我当然记得呀……{memories[0]}，现在想起来心里还是暖暖的。（离线回退模式）",
@@ -1335,6 +1456,13 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
             if path == "/ptt/start":
                 self._send_json(200, STATE.mic.start())
                 return
+            if path == "/admin/shutdown":
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    self._send_json(403, {"ok": False, "error": "loopback_only"})
+                    return
+                self._send_json(200, {"ok": True, "shutting_down": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
             if path == "/ptt/stop":
                 body = self._read_json() if int(self.headers.get("Content-Length") or "0") > 0 else {}
                 wav_bytes, err = STATE.mic.stop_and_get_wav()
@@ -1366,6 +1494,81 @@ class BridgeHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
 
+class _SafeLogSink:
+    """Headless-safe stream wrapper so `pythonw.exe` (where `sys.stdout` is `None`)
+    never throws `AttributeError` on `print(..., flush=True)` and persists logs to disk."""
+
+    def __init__(self, log_path: Path, mirror=None) -> None:
+        self.log_path = log_path
+        self.mirror = mirror
+        self.lock = threading.Lock()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.log_path.is_file() and self.log_path.stat().st_size > 1_500_000:
+            try:
+                tail = self.log_path.read_bytes()[-500_000:]
+                self.log_path.write_bytes(tail)
+            except Exception:
+                pass
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        with self.lock:
+            try:
+                with self.log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(data)
+            except Exception:
+                pass
+            if self.mirror is not None:
+                try:
+                    self.mirror.write(data)
+                except Exception:
+                    pass
+        return len(data)
+
+    def flush(self) -> None:
+        if self.mirror is not None:
+            try:
+                self.mirror.flush()
+            except Exception:
+                pass
+
+
+def _configure_logging() -> None:
+    log_file = LOG_DIR / "local_bridge.log"
+    sys.stdout = _SafeLogSink(log_file, sys.stdout)
+    sys.stderr = _SafeLogSink(log_file, sys.stderr)
+
+
+def _check_existing_instance(host: str, port: int) -> dict | None:
+    url = f"http://{host}:{port}/status"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=1.2) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+def _shutdown_existing_instance(host: str, port: int) -> bool:
+    url = f"http://{host}:{port}/admin/shutdown"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with opener.open(req, timeout=1.5) as resp:
+            ok = resp.status == 200
+    except Exception:
+        ok = False
+    if ok:
+        for _ in range(15):
+            time.sleep(0.15)
+            if _check_existing_instance(host, port) is None:
+                return True
+    return False
+
+
 def outbox_sync_loop() -> None:
     interval = max(5, int(STATE.config.get("outbox_sync_interval_seconds") or 15))
     while True:
@@ -1377,18 +1580,39 @@ def outbox_sync_loop() -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="DearLink Local Bridge Daemon v5.0")
+    parser.add_argument("--replace", action="store_true", help="Gracefully replace an existing bridge instance")
+    args, _ = parser.parse_known_args()
+
+    _configure_logging()
     host = str(STATE.config.get("listen_host") or "127.0.0.1")
     port = int(STATE.config.get("listen_port") or 18765)
     if host not in ("127.0.0.1", "localhost"):
         raise SystemExit("Security guard: Local Bridge may only bind to 127.0.0.1 / localhost.")
 
+    existing = _check_existing_instance("127.0.0.1", port)
+    if existing is not None:
+        running_ver = str(existing.get("bridge_version") or "")
+        if running_ver == BRIDGE_VERSION and not args.replace:
+            print(f"[DearLink Local Bridge v{BRIDGE_VERSION}] Already online on http://{host}:{port}; reusing existing daemon.", flush=True)
+            return
+        print(f"[DearLink Local Bridge v{BRIDGE_VERSION}] Upgrading/replacing older instance ({running_ver or 'unknown'})...", flush=True)
+        _shutdown_existing_instance("127.0.0.1", port)
+
     sync_thread = threading.Thread(target=outbox_sync_loop, daemon=True)
     sync_thread.start()
 
-    server = ThreadingHTTPServer((host, port), BridgeHTTPHandler)
-    print(f"[DearLink Local Bridge v4.0] Listening on http://{host}:{port}", flush=True)
-    print(f"[DearLink Local Bridge v4.0] Spark target: {STATE.spark_url('')}", flush=True)
-    print(f"[DearLink Local Bridge v4.0] Offline outbox: {OUTBOX_DIR}", flush=True)
+    try:
+        server = ThreadingHTTPServer((host, port), BridgeHTTPHandler)
+    except OSError as exc:
+        if _check_existing_instance("127.0.0.1", port) is not None:
+            print(f"[DearLink Local Bridge v{BRIDGE_VERSION}] Port {port} already served by another DearLink instance; exiting cleanly.", flush=True)
+            return
+        raise SystemExit(f"Failed to bind {host}:{port}: {exc}") from exc
+
+    print(f"[DearLink Local Bridge v{BRIDGE_VERSION}] Listening on http://{host}:{port}", flush=True)
+    print(f"[DearLink Local Bridge v{BRIDGE_VERSION}] Spark target: {STATE.spark_url('')}", flush=True)
+    print(f"[DearLink Local Bridge v{BRIDGE_VERSION}] Offline outbox: {OUTBOX_DIR}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

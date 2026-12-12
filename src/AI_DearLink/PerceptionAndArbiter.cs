@@ -94,6 +94,7 @@ namespace DearLink.AI
         private static float lastTiredMentionUnscaled = -9999f;
         private static float lastDirtyMentionUnscaled = -9999f;
         private static float lastTempMentionUnscaled = -9999f;
+        private static readonly Dictionary<int, float> LastStatFeedbackByActor = new Dictionary<int, float>();
 
         internal static bool IsMapReady()
         {
@@ -154,6 +155,244 @@ namespace DearLink.AI
             int key;
             AgentActor girl = GetActiveControlledGirl(out key);
             return girl != null ? girl.CharaName : "未分配";
+        }
+
+        internal static string GetActiveGirlLocationShort()
+        {
+            int key;
+            AgentActor girl = GetActiveControlledGirl(out key);
+            return girl != null ? DescribeLocationAndShelter(girl) : "未进入地图";
+        }
+
+        internal static bool IsIntimatePartner(AgentActor girl)
+        {
+            if (girl == null || girl.ChaControl == null)
+                return false;
+            if (VoiceCoordinator.IsSayaCharacter(girl.ChaControl))
+                return true;
+            int phase = girl.ChaControl.fileGameInfo != null ? girl.ChaControl.fileGameInfo.phase : 0;
+            int favor = girl.ChaControl.fileGameInfo2 != null ? girl.ChaControl.fileGameInfo2.Favor : 0;
+            return phase >= 2 || favor >= 50;
+        }
+
+        /// <summary>
+        /// Checks whether `actorPos` is under an overhead roof/building (`RoofLayer`) or inside an indoor `MapArea`.
+        /// Prevents nonsensical "let's go find a roof to hide from the rain!" lines when already indoors!
+        /// </summary>
+        internal static bool IsUnderRoofOrIndoors(Vector3 worldPos, Actor actor = null)
+        {
+            try
+            {
+                if (actor != null && (actor.AreaType == MapArea.AreaType.Indoor || actor.AreaType == MapArea.AreaType.Private))
+                    return true;
+                if (GameResources.IsInstance() && GameResources.Instance.DefinePack != null && GameResources.Instance.DefinePack.MapDefines != null)
+                {
+                    int roofMask = GameResources.Instance.DefinePack.MapDefines.RoofLayer;
+                    if (roofMask != 0 && Physics.Raycast(worldPos + new Vector3(0f, 0.35f, 0f), Vector3.up, 85f, roofMask))
+                        return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Spatial &amp; Consciousness Plausibility Filter (v5.0):
+        /// Eliminates "x-ray vision while asleep" and "seeing through solid house walls / cliffs":
+        /// - Sleeping (`State.Type.Sleep`) or collapsed (`State.Type.Collapse`) girls NEVER witness outside events.
+        /// - Bathing / toilet girls only perceive events in the immediate same room (`<= 4.5m`).
+        /// - Enforces vertical floor/cliff height bound (`|dy| <= 3.8m`) and `MapLayer` wall line-of-sight for `> 4.2m`.
+        /// </summary>
+        internal static bool HasRealisticSightAwareness(AgentActor observer, Vector3 targetPos, float maxRadius)
+        {
+            if (observer == null)
+                return false;
+
+            State.Type st = observer.StateType;
+            if (st == State.Type.Sleep || st == State.Type.Collapse)
+                return false;
+
+            Vector3 obsPos = observer.Position;
+            float dist = Vector3.Distance(obsPos, targetPos);
+            if (dist > maxRadius)
+                return false;
+
+            float dy = Mathf.Abs(obsPos.y - targetPos.y);
+            if (dy > 3.8f)
+                return false;
+
+            if (st == State.Type.Bath || st == State.Type.Toilet)
+                return dist <= 4.5f && dy <= 2.4f;
+
+            if (dist <= 4.2f)
+                return true;
+
+            try
+            {
+                if (GameResources.IsInstance() && GameResources.Instance.DefinePack != null && GameResources.Instance.DefinePack.MapDefines != null)
+                {
+                    int mapMask = GameResources.Instance.DefinePack.MapDefines.MapLayer;
+                    if (mapMask != 0)
+                    {
+                        Vector3 eyeA = obsPos + new Vector3(0f, 1.48f, 0f);
+                        Vector3 eyeB = targetPos + new Vector3(0f, 1.42f, 0f);
+                        if (!Physics.Linecast(eyeA, eyeB, mapMask))
+                            return true;
+                        // Second slightly higher sample so low railings/tables don't block genuine open sightlines
+                        Vector3 highA = obsPos + new Vector3(0f, 1.76f, 0f);
+                        Vector3 highB = targetPos + new Vector3(0f, 1.72f, 0f);
+                        if (!Physics.Linecast(highA, highB, mapMask))
+                            return true;
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return true;
+        }
+
+        internal static string DescribeLocationAndShelter(Actor subject)
+        {
+            if (subject == null || !IsMapReady())
+                return "海岛";
+
+            Vector3 pos = subject.Position;
+            bool indoors = IsUnderRoofOrIndoors(pos, subject);
+            string shelterTag = indoors ? "室内/屋檐下" : "露天户外";
+            string landmark = string.Empty;
+            float bestDist = float.MaxValue;
+
+            try
+            {
+                PointManager pm = Map.Instance.PointAgent;
+                Dictionary<int, string> baseNames = (GameResources.IsInstance() && GameResources.Instance.itemIconTables != null)
+                    ? GameResources.Instance.itemIconTables.BaseName
+                    : null;
+
+                if (pm != null && pm.BasePoints != null)
+                {
+                    for (int i = 0; i < pm.BasePoints.Length; i++)
+                    {
+                        BasePoint bp = pm.BasePoints[i];
+                        if (bp == null) continue;
+                        float d = Vector3.Distance(pos, bp.Position);
+                        if (d < bestDist)
+                        {
+                            bestDist = d;
+                            string resolvedName = null;
+                            if (baseNames == null || !baseNames.TryGetValue(bp.ID, out resolvedName) || string.IsNullOrEmpty(resolvedName))
+                                resolvedName = bp.IsHousing ? ("据点#" + (bp.ID + 1)) : ("地标#" + (bp.ID + 1));
+                            landmark = resolvedName;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (string.IsNullOrEmpty(landmark))
+                return "海岛探索区·" + shelterTag;
+            if (bestDist <= 30f)
+                return landmark + "·" + shelterTag;
+            if (bestDist <= 85f)
+                return landmark + "周边·" + shelterTag;
+            return "远离据点的海岛野外·" + shelterTag;
+        }
+
+        /// <summary>
+        /// Closed-Loop Conversational Gameplay Feedback (v5.0):
+        /// Translates meaningful free-chat emotional resonance &amp; accepted co-interactions into balanced
+        /// AI-Syoujyo stats (`Mood`, `Favor`, `Reliability`/`Sociability`/`Pheromone` FlavorSkills, and
+        /// easing `Lonely` desire), while strictly respecting native `ParameterLock` and a 22s per-actor cap!
+        /// </summary>
+        internal static void ApplyConversationalGameplayFeedback(
+            AgentActor girl,
+            string emotion,
+            float blush,
+            string executedAction,
+            bool wasUserInitiated)
+        {
+            if (girl == null || girl.AgentData == null || girl.ChaControl == null)
+                return;
+            if (DearLinkPlugin.EnableGameplayStatFeedbackEntry != null && !DearLinkPlugin.EnableGameplayStatFeedbackEntry.Value)
+                return;
+
+            try
+            {
+                if (girl.AgentData.ParameterLock)
+                    return;
+                if (Manager.Config.GameData != null && Manager.Config.GameData.ParameterLock)
+                    return;
+
+                int key = FindActorKey(girl);
+                float now = Time.unscaledTime;
+                float prevTs;
+                if (key >= 0 && LastStatFeedbackByActor.TryGetValue(key, out prevTs) && (now - prevTs) < 22f)
+                    return;
+                if (key >= 0)
+                    LastStatFeedbackByActor[key] = now;
+
+                string emo = (emotion ?? "neutral").ToLowerInvariant();
+                string act = executedAction ?? "none";
+                bool hasCoAction = act == "follow_player" || act == "date_pair_walk"
+                    || act.StartsWith("invite_");
+
+                Dictionary<int, float> stats = girl.AgentData.StatsTable;
+                ChaFileGameInfo2 g2 = girl.ChaControl.fileGameInfo2;
+
+                // Always ease `Lonely` desire when Doctor actually talks with her!
+                if (wasUserInitiated && girl.AgentData.DesireTable != null)
+                {
+                    int lonelyKey = Desire.GetDesireKey(Desire.Type.Lonely);
+                    float curLonely;
+                    if (lonelyKey >= 0 && girl.AgentData.DesireTable.TryGetValue(lonelyKey, out curLonely) && curLonely > 10f)
+                        girl.SetDesire(lonelyKey, curLonely * 0.45f);
+                }
+
+                if (emo == "angry" || emo == "sad")
+                {
+                    if (stats != null && stats.ContainsKey((int)StatusType.Mood))
+                        stats[(int)StatusType.Mood] = Mathf.Clamp(stats[(int)StatusType.Mood] - 3.0f, 5f, 100f);
+                    return;
+                }
+
+                float moodDelta = (emo == "happy" || emo == "tender" || hasCoAction) ? 4.5f : (wasUserInitiated ? 2.0f : 0f);
+                if (moodDelta > 0f && stats != null && stats.ContainsKey((int)StatusType.Mood))
+                    stats[(int)StatusType.Mood] = Mathf.Clamp(stats[(int)StatusType.Mood] + moodDelta, 0f, 100f);
+
+                if (!wasUserInitiated && !hasCoAction)
+                    return;
+
+                if (emo == "shy" || blush >= 0.45f || act == "date_pair_walk" || act == "invite_h")
+                {
+                    if (g2 != null)
+                        g2.Favor = Mathf.Clamp(g2.Favor + 2, 0, 100);
+                    girl.AddFlavorSkill(FlavorType.Pheromone, 2);
+                    if (IsIntimatePartner(girl) && stats != null && stats.ContainsKey((int)StatusType.Immoral))
+                        stats[(int)StatusType.Immoral] = Mathf.Clamp(stats[(int)StatusType.Immoral] + 2.5f, 0f, 100f);
+                }
+                else if (emo == "happy" || emo == "tender" || hasCoAction)
+                {
+                    if (g2 != null)
+                        g2.Favor = Mathf.Clamp(g2.Favor + 2, 0, 100);
+                    girl.AddFlavorSkill(FlavorType.Reliability, 2);
+                    girl.AddFlavorSkill(FlavorType.Sociability, 1);
+                }
+                else if (wasUserInitiated)
+                {
+                    if (g2 != null)
+                        g2.Favor = Mathf.Clamp(g2.Favor + 1, 0, 100);
+                    girl.AddFlavorSkill(FlavorType.Sociability, 1);
+                }
+            }
+            catch
+            {
+            }
         }
 
         internal static AgentActor GetActiveControlledGirl(out int actorKey)
@@ -504,6 +743,10 @@ namespace DearLink.AI
             if (dist > 8.0f)
                 wasOutsideCloseContact = true;
 
+            // Plausibility check: never trigger proactive dialogue across cliffs/floors or solid house walls!
+            if (!HasRealisticSightAwareness(activeGirl, player.Position, 15.5f))
+                return;
+
             float sinceChat = Time.unscaledTime - NativeDialogueUI.LastDialogueActivityUnscaled;
             float sinceProactive = Time.unscaledTime - lastProactiveFiredUnscaled;
             float adaptiveCooldown = ComputeAdaptiveProactiveCooldown();
@@ -527,7 +770,7 @@ namespace DearLink.AI
                         activeGirl,
                         activeKey,
                         "close_contact",
-                        "博士刚刚走到你面前不到 2.5 米处与你照面，请结合你们之前共同发生过的互动或她刚做完的事自然开口（不要每次只说天气或肚子饿）");
+                        "博士刚刚走到你面前不到 2.5 米处与你照面，请结合当前所在场所、你们之前共同发生过的互动或刚做完的事自然开口（不要每次只说天气或肚子饿）");
                 }
                 return;
             }
@@ -536,7 +779,7 @@ namespace DearLink.AI
                 return;
 
             // 2. Native-inspired Special Event Dialogue Hook (witnessed Doctor with another girl,
-            //    Saya just finished cooking/bathing/waking, or recent intimate afterglow)!
+            //    Saya just finished cooking/bathing/waking/recovering, or recent intimate afterglow)!
             SpecialTopicHook pendingSpecial = IslandEventJournal.TryConsumeSpecialProactiveTopic(activeGirl.CharaName);
             if (pendingSpecial != null && dist <= 13f)
             {
@@ -545,6 +788,7 @@ namespace DearLink.AI
             }
 
             // 3. Doctor just finished a visible activity nearby (`Fishing`, `Cook`, `Craft`, `Housing`, `Photo`)
+            //    If they had a pending deferred promise ("等忙完一起去吃饭/散步"), fulfill it right now!
             if (dist <= 13f
                 && !string.IsNullOrEmpty(IslandEventJournal.LastCompletedPlayerAction)
                 && IslandEventJournal.LastCompletedPlayerActionUnscaled > lastCommentedPlayerActionUnscaled
@@ -552,25 +796,50 @@ namespace DearLink.AI
                 && (Time.unscaledTime - IslandEventJournal.LastCompletedPlayerActionUnscaled) <= 22f)
             {
                 lastCommentedPlayerActionUnscaled = Time.unscaledTime;
-                FireTrackedProactive(
-                    activeGirl,
-                    activeKey,
-                    "observed_player_action",
-                    "你在近处看到博士刚刚结束了「" + IslandEventJournal.LastCompletedPlayerAction + "」，请自然搭话关心或提议接下来一起做点什么");
+                string pendingPromise = IslandEventJournal.TryConsumePendingPromiseForGirl(activeGirl.CharaName);
+                if (!string.IsNullOrEmpty(pendingPromise))
+                {
+                    FireTrackedProactive(
+                        activeGirl,
+                        activeKey,
+                        "promise_follow_up",
+                        "你在近处看到博士刚刚忙完了「" + IslandEventJournal.LastCompletedPlayerAction + "」，而你们刚才约好了「" + pendingPromise + "」，请开心地主动提起并邀请博士一起去兑现约定");
+                }
+                else
+                {
+                    FireTrackedProactive(
+                        activeGirl,
+                        activeKey,
+                        "observed_player_action",
+                        "你在近处看到博士刚刚结束了「" + IslandEventJournal.LastCompletedPlayerAction + "」，请自然搭话关心成果或提议接下来一起做点什么");
+                }
                 return;
             }
 
-            // 4. Sudden Rain / Storm reaction when within 15m -> invite shelter together!
+            // 4. Sudden Rain / Storm reaction when within 15m -> distinguishes outdoors vs already indoors under a roof!
             if ((IslandEventJournal.LastWeatherChange == Weather.Rain || IslandEventJournal.LastWeatherChange == Weather.Storm)
                 && IslandEventJournal.LastWeatherChangeUnscaled > lastCommentedWeatherUnscaled
                 && (Time.unscaledTime - IslandEventJournal.LastWeatherChangeUnscaled) < 25f)
             {
                 lastCommentedWeatherUnscaled = Time.unscaledTime;
-                FireTrackedProactive(
-                    activeGirl,
-                    activeKey,
-                    "weather_change",
-                    "岛上刚刚突然变天下雨了，博士就在附近，请主动招呼博士一起去屋檐或室内坐下避雨（可搭配 action: invite_break）");
+                bool girlIndoors = IsUnderRoofOrIndoors(activeGirl.Position, activeGirl);
+                bool playerIndoors = IsUnderRoofOrIndoors(player.Position, player);
+                if (!girlIndoors || !playerIndoors)
+                {
+                    FireTrackedProactive(
+                        activeGirl,
+                        activeKey,
+                        "weather_change_shelter",
+                        "岛上刚刚突然变天下雨了而你们还在露天户外，请主动招呼附近的博士一起去屋檐下或室内坐下避雨（可搭配 action: invite_break）");
+                }
+                else
+                {
+                    FireTrackedProactive(
+                        activeGirl,
+                        activeKey,
+                        "weather_change_indoors",
+                        "外面刚刚下起雨来了，幸好你和博士此刻已经在室内屋檐下不会被淋湿，请自然感叹一句在屋里听雨很惬意（不要再说去找屋檐避雨）");
+                }
                 return;
             }
 
@@ -591,7 +860,7 @@ namespace DearLink.AI
                 return;
             }
 
-            // 6. In-game time-of-day / mealtime co-interaction invitations (max once per slot per day, only if Doctor hasn't been spammed)
+            // 6. In-game time-of-day / mealtime co-interaction invitations (relationship-stage aware!)
             if (unansweredProactiveCount >= 2)
                 return;
 
@@ -613,10 +882,13 @@ namespace DearLink.AI
                         if (slotKey != lastGameTimeSlotKey)
                         {
                             lastGameTimeSlotKey = slotKey;
+                            bool intimate = IsIntimatePartner(activeGirl);
                             string hint = slot == "morning" ? "现在是海岛清晨，主动向附近的博士道早安，问问今天想一起去哪里转转"
                                 : slot == "noon_meal" ? "到了海岛正午时分，主动问附近的博士要不要一起去吃点东西（可搭配 action: invite_eat）"
                                 : slot == "evening_meal" ? "海岛到了傍晚时分，主动和附近的博士聊聊今天一起做过的事或约他一起吃晚饭"
-                                : "海岛夜深了，主动轻声问附近的博士要不要一起回屋休息（可搭配 action: invite_sleep）";
+                                : (intimate
+                                    ? "海岛夜深了，主动轻声问附近的博士要不要一起回屋休息（可搭配 action: invite_sleep）"
+                                    : "海岛夜深了，礼貌温柔地跟附近的博士道声晚安，提醒他早点休息");
                             FireTrackedProactive(activeGirl, activeKey, "game_time_" + slot, hint);
                         }
                     }
@@ -940,12 +1212,14 @@ namespace DearLink.AI
             bool forChat = !drainEvents;
 
             string weatherDesc = DescribeEnvironment();
+            string locationDesc = DescribeLocationAndShelter((Actor)focusGirl ?? (Actor)player);
             string selfFeeling = focusGirl != null ? DescribeBodyFeeling(focusGirl, forChat) : "状态平稳";
             bool allowModelSwitch = DearLinkPlugin.AllowModelSwitchFocusEntry != null && DearLinkPlugin.AllowModelSwitchFocusEntry.Value;
 
-            StringBuilder sb = new StringBuilder(3072);
+            StringBuilder sb = new StringBuilder(3200);
             sb.Append("{");
             sb.Append("\"weather_desc\":\"").Append(BridgeClient.JsonEscape(weatherDesc)).Append("\",");
+            sb.Append("\"location_desc\":\"").Append(BridgeClient.JsonEscape(locationDesc)).Append("\",");
             sb.Append("\"real_local_time\":\"").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm")).Append("\",");
             sb.Append("\"self_feeling\":\"").Append(BridgeClient.JsonEscape(selfFeeling)).Append("\",");
             sb.Append("\"in_comm\":").Append(player.CommCompanion != null ? "true" : "false").Append(",");
@@ -1049,15 +1323,19 @@ namespace DearLink.AI
                 }
             }
 
-            string liveAct = dist <= 24f
+            bool hasClearSight = HasRealisticSightAwareness(observer, player.Position, 24f);
+            string liveAct = hasClearSight
                 ? IslandEventJournal.DescribeLivePlayerActivity(player)
-                : "距离超过视线范围，暂时看不清博士在做什么";
+                : (dist <= 24f ? "与博士之间有墙壁或高低地形阻隔，暂时看不见博士具体在做什么" : "距离超过视线范围，暂时看不清博士在做什么");
             bool busy = IslandEventJournal.IsPlayerBusyWithFocusedTask(player);
+            bool pIndoors = IsUnderRoofOrIndoors(player.Position, player);
 
-            StringBuilder sb = new StringBuilder(280);
+            StringBuilder sb = new StringBuilder(340);
             sb.Append("{")
               .Append("\"distance_m\":").Append(distStr).Append(",")
               .Append("\"zone\":\"").Append(BridgeClient.JsonEscape(zone)).Append("\",")
+              .Append("\"has_line_of_sight\":").Append(hasClearSight ? "true" : "false").Append(",")
+              .Append("\"is_indoors\":").Append(pIndoors ? "true" : "false").Append(",")
               .Append("\"relative_orientation\":\"").Append(BridgeClient.JsonEscape(orient)).Append("\",")
               .Append("\"is_busy_focused\":").Append(busy ? "true" : "false").Append(",")
               .Append("\"current_activity\":\"").Append(BridgeClient.JsonEscape(liveAct)).Append("\"")
@@ -1592,12 +1870,13 @@ namespace DearLink.AI
             {
                 try
                 {
+                    bool intimate = IsIntimatePartner(girl);
+                    bool isDate = intent == "date_pair_walk" && intimate;
                     PreemptCurrentActivityForNewIntent(girl, Desire.Type.None);
                     SafeActivateAgentNavigation(girl);
-                    bool isDate = intent == "date_pair_walk";
                     if (ActivatePairingMethod != null)
                         ActivatePairingMethod.Invoke(girl, new object[] { isDate ? 1 : 0, isDate });
-                    if (isDate && girl.ChaControl != null && girl.ChaControl.fileGameInfo != null && girl.ChaControl.fileGameInfo.phase >= 2)
+                    if (isDate)
                         girl.ActivateHoldingHands(0, true);
                     ActiveLeases.Remove(actorKey);
                     return true;
@@ -1669,10 +1948,16 @@ namespace DearLink.AI
                     desireBoost = Desire.Type.Break;
                     break;
                 case "invite_sleep":
-                    targetMode = HasNearbyFacilityForEvent(girl.Position, AIProject.EventType.Sleep | AIProject.EventType.ShallowSleep)
+                    targetMode = (IsIntimatePartner(girl) && HasNearbyFacilityForEvent(girl.Position, AIProject.EventType.Sleep | AIProject.EventType.ShallowSleep))
                         ? Desire.ActionType.InviteSleep
                         : Desire.ActionType.SearchSleep;
                     desireBoost = Desire.Type.Sleep;
+                    break;
+                case "invite_h":
+                    if (!isExplicitDialogueIntent || !IsIntimatePartner(girl))
+                        return false;
+                    targetMode = Desire.ActionType.SearchH;
+                    desireBoost = Desire.Type.H;
                     break;
                 default:
                     return false;

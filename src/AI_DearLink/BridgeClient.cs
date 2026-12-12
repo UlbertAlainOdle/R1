@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -44,6 +45,7 @@ namespace DearLink.AI
     internal sealed class BridgeStatusSnapshot
     {
         public bool BridgeOnline;
+        public string BridgeVersion = "";
         public bool SparkOnline;
         public bool SubModelOnline;
         public bool AsrOnline;
@@ -96,16 +98,29 @@ namespace DearLink.AI
 
     internal static class BridgeClient
     {
+        internal const string ExpectedBridgeVersion = "5.0.0";
+        private static string dearLinkRootDir;
+        private static string bridgeScriptPath;
         private static string outboxFallbackDir;
         internal static BridgeStatusSnapshot LatestStatus = new BridgeStatusSnapshot();
         private static float nextAutoStatusPollUnscaled;
+        private static int autoSpawnLock;
+        private static float nextAllowedAutoSpawnRealtime;
+        private static int consecutiveAutoSpawnFailures;
 
         internal static void PollStatusPeriodically()
         {
             if (Time.unscaledTime < nextAutoStatusPollUnscaled)
                 return;
             nextAutoStatusPollUnscaled = Time.unscaledTime + 15f;
-            FetchStatusAsync(null);
+            FetchStatusAsync(snap =>
+            {
+                bool autoOn = DearLinkPlugin.AutoStartLocalBridgeEntry == null || DearLinkPlugin.AutoStartLocalBridgeEntry.Value;
+                if (autoOn && (!snap.BridgeOnline || (!string.IsNullOrEmpty(snap.BridgeVersion) && snap.BridgeVersion != ExpectedBridgeVersion)))
+                {
+                    EnsureBridgeOnlineAsync(false);
+                }
+            });
         }
 
         internal static string BaseUrl
@@ -123,15 +138,147 @@ namespace DearLink.AI
         {
             try
             {
-                // AI1116 -> AI-Syoujyo -> E:\Illusion -> E:\Illusion\DearLink\data\outbox
+                // AI1116 -> AI-Syoujyo -> E:\Illusion -> E:\Illusion\DearLink
                 string ai1116 = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
                 string aiRoot = Directory.GetParent(ai1116).FullName;
                 string illusionRoot = Directory.GetParent(aiRoot).FullName;
-                outboxFallbackDir = Path.Combine(Path.Combine(Path.Combine(illusionRoot, "DearLink"), "data"), "outbox");
+                dearLinkRootDir = Path.Combine(illusionRoot, "DearLink");
+                bridgeScriptPath = Path.Combine(Path.Combine(dearLinkRootDir, "bridge"), "local_bridge.py");
+                outboxFallbackDir = Path.Combine(Path.Combine(dearLinkRootDir, "data"), "outbox");
             }
             catch
             {
             }
+        }
+
+        private static string ResolveHeadlessPythonExecutable()
+        {
+            try
+            {
+                string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+                string[] dirs = pathEnv.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string d = dirs[i].Trim().Trim('"');
+                    if (string.IsNullOrEmpty(d)) continue;
+                    string pyw = Path.Combine(d, "pythonw.exe");
+                    if (File.Exists(pyw)) return pyw;
+                }
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string d = dirs[i].Trim().Trim('"');
+                    if (string.IsNullOrEmpty(d)) continue;
+                    string py = Path.Combine(d, "python.exe");
+                    if (File.Exists(py)) return py;
+                }
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localApp))
+                {
+                    string pyRoot = Path.Combine(Path.Combine(localApp, "Programs"), "Python");
+                    if (Directory.Exists(pyRoot))
+                    {
+                        string[] subs = Directory.GetDirectories(pyRoot, "Python*");
+                        for (int i = subs.Length - 1; i >= 0; i--)
+                        {
+                            string pyw = Path.Combine(subs[i], "pythonw.exe");
+                            if (File.Exists(pyw)) return pyw;
+                            string py = Path.Combine(subs[i], "python.exe");
+                            if (File.Exists(py)) return py;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return "pythonw.exe";
+        }
+
+        private static bool TrySpawnOrUpgradeBridgeSync(bool forceReplace)
+        {
+            if (string.IsNullOrEmpty(bridgeScriptPath) || !File.Exists(bridgeScriptPath))
+                return false;
+
+            if (Interlocked.CompareExchange(ref autoSpawnLock, 1, 0) != 0)
+                return false;
+
+            try
+            {
+                if (!forceReplace)
+                {
+                    string cur = GetText(BaseUrl + "/status", 900);
+                    BridgeStatusSnapshot curSnap = ParseStatus(cur);
+                    if (curSnap.BridgeOnline && curSnap.BridgeVersion == ExpectedBridgeVersion)
+                    {
+                        consecutiveAutoSpawnFailures = 0;
+                        return true;
+                    }
+                }
+
+                string pyExe = ResolveHeadlessPythonExecutable();
+                string args = "\"" + bridgeScriptPath + "\"" + (forceReplace ? " --replace" : "");
+                ProcessStartInfo psi = new ProcessStartInfo
+                {
+                    FileName = pyExe,
+                    Arguments = args,
+                    WorkingDirectory = Path.GetDirectoryName(bridgeScriptPath),
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                psi.EnvironmentVariables["PYTHONUTF8"] = "1";
+                psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+
+                Process proc = Process.Start(psi);
+                if (proc == null)
+                    return false;
+
+                for (int i = 0; i < 14; i++)
+                {
+                    Thread.Sleep(200);
+                    string check = GetText(BaseUrl + "/status", 900);
+                    BridgeStatusSnapshot snap = ParseStatus(check);
+                    if (snap.BridgeOnline)
+                    {
+                        consecutiveAutoSpawnFailures = 0;
+                        MainThreadDispatcher.Enqueue(() => { LatestStatus = snap; });
+                        DearLinkPlugin.Log.LogInfo("[DearLink] Silent local bridge daemon online (v" + snap.BridgeVersion + ").");
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                DearLinkPlugin.Log.LogWarning("[DearLink] Auto-start local bridge warning: " + ex.Message);
+            }
+            finally
+            {
+                consecutiveAutoSpawnFailures = Mathf.Min(5, consecutiveAutoSpawnFailures + 1);
+                Interlocked.Exchange(ref autoSpawnLock, 0);
+            }
+            return false;
+        }
+
+        internal static void EnsureBridgeOnlineAsync(bool forceReplace, Action<BridgeStatusSnapshot> onDone = null)
+        {
+            float nowRt = Time.realtimeSinceStartup;
+            if (!forceReplace && nowRt < nextAllowedAutoSpawnRealtime)
+                return;
+            float cooldown = consecutiveAutoSpawnFailures <= 0 ? 8f : (consecutiveAutoSpawnFailures == 1 ? 22f : 55f);
+            nextAllowedAutoSpawnRealtime = nowRt + cooldown;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                TrySpawnOrUpgradeBridgeSync(forceReplace);
+                string resp = GetText(BaseUrl + "/status", 2200);
+                BridgeStatusSnapshot snap = ParseStatus(resp);
+                MainThreadDispatcher.Enqueue(() =>
+                {
+                    LatestStatus = snap;
+                    if (onDone != null)
+                        onDone(snap);
+                });
+            });
         }
 
         internal static void FetchStatusAsync(Action<BridgeStatusSnapshot> onDone)
@@ -218,9 +365,14 @@ namespace DearLink.AI
         internal static void SendChatAsync(string payloadJson, Action<ChatReplyPayload> onComplete)
         {
             string url = BaseUrl + "/chat";
+            bool allowAutoHeal = DearLinkPlugin.AutoStartLocalBridgeEntry == null || DearLinkPlugin.AutoStartLocalBridgeEntry.Value;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 string resp = PostJson(url, payloadJson, 38000);
+                if (string.IsNullOrEmpty(resp) && allowAutoHeal && TrySpawnOrUpgradeBridgeSync(false))
+                {
+                    resp = PostJson(url, payloadJson, 38000);
+                }
                 ChatReplyPayload parsed = ParseChatReply(resp);
                 float[] wavSamples = null;
                 int wavSampleRate = 24000;
@@ -247,9 +399,14 @@ namespace DearLink.AI
         internal static void StartPushToTalkAsync(Action<bool, string> onResult)
         {
             string url = BaseUrl + "/ptt/start";
+            bool allowAutoHeal = DearLinkPlugin.AutoStartLocalBridgeEntry == null || DearLinkPlugin.AutoStartLocalBridgeEntry.Value;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 string resp = PostJson(url, "{}", 3000);
+                if (string.IsNullOrEmpty(resp) && allowAutoHeal && TrySpawnOrUpgradeBridgeSync(false))
+                {
+                    resp = PostJson(url, "{}", 3000);
+                }
                 bool ok = !string.IsNullOrEmpty(resp) && (resp.Contains("\"ok\": true") || resp.Contains("\"ok\":true"));
                 string err = ok ? string.Empty : ExtractJsonString(resp ?? string.Empty, "error");
                 MainThreadDispatcher.Enqueue(() =>
@@ -357,6 +514,7 @@ namespace DearLink.AI
                 return s;
             }
             s.BridgeOnline = HasTrue(json, "bridge_online") || HasTrue(json, "ok");
+            s.BridgeVersion = ExtractJsonString(json, "bridge_version");
             s.SparkOnline = HasTrue(json, "spark_online");
             s.SubModelOnline = HasTrue(json, "submodel_online");
             s.AsrOnline = HasTrue(json, "asr_online");
