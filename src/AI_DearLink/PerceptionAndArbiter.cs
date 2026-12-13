@@ -1052,14 +1052,20 @@ namespace DearLink.AI
                 {
                     string deliveredItem = PendingScroungeItemByActor[key];
                     PendingScroungeItemByActor.Remove(key);
-                    IslandEventJournal.RecordSharedPlayerEvent(
-                        actor.CharaName,
-                        "心愿物品「" + deliveredItem + "」得到了博士的满足",
-                        0.92f,
-                        160f,
-                        "witnessed_wish_gift_other");
-                    if (Vector3.Distance(actor.Position, Map.Instance.Player.Position) <= SensoryRadiusMeters + 5f)
+                    // Compatibility guard for `AI1116_AgentWelfare.dll` (`[Item requests] Auto deliver = true`):
+                    // Only attribute a wish fulfillment to the Doctor if the Doctor was actually right beside/conversing
+                    // with her (not when `AutoItemRequests.TryComplete` auto-deducted items from remote storage!).
+                    PlayerActor pl = Map.Instance.Player;
+                    bool playerPresentForHandOver = pl != null
+                        && (pl.CommCompanion == actor || Vector3.Distance(actor.Position, pl.Position) <= 4.2f);
+                    if (playerPresentForHandOver)
                     {
+                        IslandEventJournal.RecordSharedPlayerEvent(
+                            actor.CharaName,
+                            "心愿物品「" + deliveredItem + "」得到了博士的满足",
+                            0.92f,
+                            160f,
+                            "witnessed_wish_gift_other");
                         EnqueueEvent("{"
                             + "\"type\":\"item_delivered\","
                             + "\"actor_key\":" + key + ","

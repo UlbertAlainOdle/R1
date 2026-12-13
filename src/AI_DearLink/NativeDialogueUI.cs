@@ -17,6 +17,7 @@ namespace DearLink.AI
     {
         private static GameObject canvasObj;
         private static GameObject barPanel;
+        private static GameObject hotkeyShieldObj;
         private static GameObject quickChipsContainer;
         private static GameObject hSubtitleBanner;
         private static Text hSubtitleText;
@@ -27,6 +28,7 @@ namespace DearLink.AI
         private static Text statusHintLabel;
         private static Font uiFont;
         private static readonly List<string> LatestDynamicChoices = new List<string>();
+        private static int releaseHotkeyShieldAtFrame = -100;
 
         private static AgentActor activeGirl;
         private static ChaControl activeCha;
@@ -96,6 +98,7 @@ namespace DearLink.AI
                 UnityEngine.Object.Destroy(canvasObj);
                 canvasObj = null;
                 barPanel = null;
+                hotkeyShieldObj = null;
                 quickChipsContainer = null;
                 hSubtitleBanner = null;
                 inputField = null;
@@ -172,6 +175,16 @@ namespace DearLink.AI
 
         internal static void Tick()
         {
+            if (releaseHotkeyShieldAtFrame > 0 && Time.frameCount > releaseHotkeyShieldAtFrame)
+            {
+                releaseHotkeyShieldAtFrame = -100;
+                if (!IsBarOpen && EventSystem.current != null && hotkeyShieldObj != null
+                    && EventSystem.current.currentSelectedGameObject == hotkeyShieldObj)
+                {
+                    EventSystem.current.SetSelectedGameObject(null);
+                }
+            }
+
             if (openedCaptionOutsideComm && Time.unscaledTime >= autoHideCaptionAtUnscaled)
             {
                 openedCaptionOutsideComm = false;
@@ -186,6 +199,19 @@ namespace DearLink.AI
 
             if (!IsBarOpen)
                 return;
+
+            // Ensure mouse cursor stays unlocked & visible even if `AI_PovX.dll` first-person mode is active,
+            // and keep `InputField` selected so `BepInEx.InputHotkeyBlock` blocks `HideAllUI` (Space),
+            // `AgentTrainer` (KeypadEnter), `CareBairPackage` (W/D/Tab), and `AI_PovX` (, / . / Z)!
+            if (!Cursor.visible || Cursor.lockState != CursorLockMode.None)
+            {
+                Cursor.visible = true;
+                Cursor.lockState = CursorLockMode.None;
+            }
+            if (inputField != null && EventSystem.current != null && EventSystem.current.currentSelectedGameObject != inputField.gameObject)
+            {
+                FocusInputField();
+            }
 
             if (PerceptionAndArbiter.IsHSceneActive() && !HSceneLinkage.CanInteractInHScene)
             {
@@ -344,10 +370,23 @@ namespace DearLink.AI
 
         internal static void CloseInputBar()
         {
+            bool wasOpen = barPanel != null && barPanel.activeSelf;
             if (barPanel != null)
                 barPanel.SetActive(false);
-            if (EventSystem.current != null && inputField != null && EventSystem.current.currentSelectedGameObject == inputField.gameObject)
-                EventSystem.current.SetSelectedGameObject(null);
+            if (EventSystem.current != null)
+            {
+                // Hold `BepInEx.InputHotkeyBlock`'s `InputField` check for 1 extra frame so closing via
+                // `KeypadEnter` / `Return` / `Escape` never leaks into `AgentTrainer` (`KeypadEnter`) on the same frame!
+                if (wasOpen && hotkeyShieldObj != null)
+                {
+                    EventSystem.current.SetSelectedGameObject(hotkeyShieldObj);
+                    releaseHotkeyShieldAtFrame = Time.frameCount + 1;
+                }
+                else if (inputField != null && EventSystem.current.currentSelectedGameObject == inputField.gameObject)
+                {
+                    EventSystem.current.SetSelectedGameObject(null);
+                }
+            }
         }
 
         internal static void BeginPushToTalk()
@@ -888,6 +927,13 @@ namespace DearLink.AI
             CanvasScaler scaler = canvasObj.GetComponent<CanvasScaler>();
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
             scaler.referenceResolution = new Vector2(1920f, 1080f);
+
+            // Invisible 0x0 InputField shield for 1-frame post-close `BepInEx.InputHotkeyBlock` protection
+            hotkeyShieldObj = new GameObject("HotkeyBlockShield", typeof(RectTransform), typeof(InputField));
+            hotkeyShieldObj.transform.SetParent(canvasObj.transform, false);
+            hotkeyShieldObj.GetComponent<RectTransform>().sizeDelta = Vector2.zero;
+            InputField shieldField = hotkeyShieldObj.GetComponent<InputField>();
+            shieldField.readOnly = true;
 
             hSubtitleBanner = new GameObject("HWhisperBanner", typeof(RectTransform), typeof(Image));
             hSubtitleBanner.transform.SetParent(canvasObj.transform, false);

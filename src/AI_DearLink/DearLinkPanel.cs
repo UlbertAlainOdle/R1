@@ -86,6 +86,13 @@ namespace DearLink.AI
             if (!IsOpen)
                 return;
 
+            // Keep cursor unlocked & clickable even when `AI_PovX` first-person camera mode is active
+            if (!Cursor.visible || Cursor.lockState != CursorLockMode.None)
+            {
+                Cursor.visible = true;
+                Cursor.lockState = CursorLockMode.None;
+            }
+
             if (Time.unscaledTime >= nextRefreshUnscaled)
             {
                 nextRefreshUnscaled = Time.unscaledTime + 3.0f;

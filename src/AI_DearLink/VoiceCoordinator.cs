@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using AIChara;
 using HarmonyLib;
 using UnityEngine;
@@ -20,6 +21,57 @@ namespace DearLink.AI
     internal static class VoiceCoordinator
     {
         private static readonly Dictionary<int, AudioSource> CustomSourcesByChaId = new Dictionary<int, AudioSource>();
+        private static bool subtitlesReflectionResolved;
+        private static FieldInfo subtitlesPaneField;
+
+        internal static int GetExternalSubtitleChildCount()
+        {
+            try
+            {
+                GameObject pane = ResolveExternalSubtitlesPane();
+                if (pane != null)
+                    return pane.transform.childCount;
+            }
+            catch
+            {
+            }
+            return -1;
+        }
+
+        internal static void SuppressMutedExternalSubtitlesSince(int childCountBeforePlay)
+        {
+            if (childCountBeforePlay < 0)
+                return;
+            try
+            {
+                GameObject pane = ResolveExternalSubtitlesPane();
+                if (pane == null)
+                    return;
+                int nowCount = pane.transform.childCount;
+                for (int i = childCountBeforePlay; i < nowCount; i++)
+                {
+                    Transform child = pane.transform.GetChild(i);
+                    if (child != null && child.gameObject != null)
+                        child.gameObject.SetActive(false);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static GameObject ResolveExternalSubtitlesPane()
+        {
+            if (!subtitlesReflectionResolved)
+            {
+                subtitlesReflectionResolved = true;
+                Type capType = AccessTools.TypeByName("KK_Plugins.Subtitles+Caption")
+                    ?? AccessTools.TypeByName("KK_Plugins.Subtitles.Caption");
+                if (capType != null)
+                    subtitlesPaneField = AccessTools.Field(capType, "Pane");
+            }
+            return subtitlesPaneField != null ? (subtitlesPaneField.GetValue(null) as GameObject) : null;
+        }
 
         internal static bool IsSayaCharacter(ChaControl cha)
         {
@@ -188,7 +240,12 @@ namespace DearLink.AI
     [HarmonyPatch(typeof(Manager.Voice), "Play")]
     internal static class MuteOverlappingNativeVoicePatch
     {
-        private static void Postfix(Transform voiceTrans, Transform __result)
+        private static void Prefix(out int __state)
+        {
+            __state = VoiceCoordinator.GetExternalSubtitleChildCount();
+        }
+
+        private static void Postfix(Transform voiceTrans, Transform __result, int __state)
         {
             if (__result == null)
                 return;
@@ -202,6 +259,9 @@ namespace DearLink.AI
                         src.mute = true;
                         src.volume = 0f;
                     }
+                    // Prevent `AI_Subtitles.dll` (`KK_Plugins.Subtitles`) from displaying translated subtitles
+                    // for muted Japanese voice lines that would collide with Saya's Qwen3-TTS dialogue/H-whispers!
+                    VoiceCoordinator.SuppressMutedExternalSubtitlesSince(__state);
                 }
             }
             catch
