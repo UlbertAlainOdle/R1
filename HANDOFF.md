@@ -154,7 +154,50 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:18765/status' | ConvertTo-Json
 
 ---
 
-## 7. 当前实测观察与后续可继续优化方向
+## 7. 对比原版的修改范围与自研代码归属（零侵入核对表）
+
+### 7.1 对两款原版游戏目录的磁盘改动范围
+- **原版文件改动数：`0`**（已通过 `safety/manage_deployment.ps1 -Action verify` 对比 `safety/baseline_manifest.json` 校验）。
+  - 两款游戏的 `Assembly-CSharp.dll`、游戏脚本、Unity 资源包、已有第三方 BepInEx 插件（384 个 DLL）、角色卡、存档、配置文件均 **100% 保持原样，未修改任何 1 字节**。
+- **磁盘上唯一新增的 2 个外部插件文件**（均为本项目从零编写）：
+  1. `E:\Illusion\AI-Syoujyo\AI1116\BepInEx\Plugins\AI1116_DearLink.dll`（由 `src/AI_DearLink/*.cs` 编译）
+  2. `E:\Illusion\HoneySelect 2\BepInEx\plugins\HS2_DearMemoryLogger.dll`（由 `src/HS2_DearMemoryLogger/HS2_DearMemoryLogger.cs` 编译）
+- **完全可逆**：执行 `一键回退_rollback.bat`（或直接删除上述 2 个 DLL + 可选删除 `BepInEx/config/local.dear.*.cfg`）即 100% 恢复原版状态。
+
+### 7.2 运行时内存 Hook 范围（仅在游戏运行期间通过 Harmony 挂载）
+所有对原版逻辑的拦截与扩展均为**纯运行时内存补丁**，共涉及以下精确钩子点：
+
+- **《AI少女》（`AI1116_DearLink.dll`，共 27 个 Harmony 补丁）**：
+  - **H 场景状态观测（5 个，纯 Postfix 只读记录，不改动 H 玩法流程）**：
+    `HScene.SetStartVoice`、`HScene.ChangeAnimation`、`HSceneFlagCtrl.AddOrgasm`、`HScene.EndProc`、`HScene.CloseADV`
+  - **岛屿互动事件采集（7 个，纯 Postfix 只读记录，不拦截原版执行）**：
+    `AgentActor.StartTalk(string, string)`、`AgentActor.PresentADV`、`AgentActor.StartScroungeEvent`、`AgentActor.ActivatePairing(int, bool)`、`AgentActor.DeactivatePairing(int)`、`AgentActor.ApplyFoodParameter(StuffItem)`、`AgentActor.ApplyDrinkParameter(StuffItem)`
+  - **对话 UI 接入与防误退出（10 个）**：
+    `AgentActor.StartCommunication` / `StartDateCommunication` / `EndCommunication` / `CancelCommunication`（自动呼出/关闭输入条）；
+    `MapUIContainer.RefreshCommands`（在原版对话菜单首项注入“自由交谈”）；
+    `GameUtil.GameEnd(bool)`、`Manager.Scene.GameEnd(bool)`、`MapUIContainer.SwitchSystemMenu`、`Manager.Input.IsPressedCancel`、`Manager.Input.IsPressedKey(KeyCode)`（仅在输入条/面板打开期间拦截 `Esc`，防止退出游戏）
+  - **其余角色礼让防打扰（3 个，仅在开启礼让开关且对象为非主控角色时生效）**：
+    `AgentActor.ChangeBehavior(Desire.ActionType)`（拦截非主控角色对玩家的 27 类求爱/搭话/逆推/邀请并重置为 `Normal`）、`AgentActor.CanRevRape`、`AgentActor.AdvEventStart_SleepingPlayer(PlayerActor)`
+  - **语音防双声重叠（2 个，仅在 `auto_saya_only` 且 Saya TTS 在线时静音其原版日配与外置日文字幕）**：
+    `Manager.Voice.Play`、`ChaControl.SetVoiceTransform(Transform)`
+- **《HoneySelect 2》（`HS2_DearMemoryLogger.dll`，共 4 个纯只读观测补丁）**：
+  - `HScene.SetStartAnimationInfo`、`HScene.ChangeAnimation`、`HSceneFlagCtrl.AddOrgasm`、`HSceneManager.EndHScene`
+
+### 7.3 本项目（`E:\Illusion\DearLink` / `R1`）与远端 `Dear` 的代码归属
+- **全部由本轮会话从零编写（100% 自研新增）**：
+  - `src/AI_DearLink/` 下全部 9 个 C# 源文件与 `build.ps1`
+  - `src/HS2_DearMemoryLogger/` 下全部源码与 `build.ps1`
+  - `bridge/` 下全部 3 个 Python 文件（`local_bridge.py`、`mic_recorder.py`、`check_status.py`）
+  - `safety/` 下全部部署、基线校验、一键启动与推送脚本
+  - `spark_bundle/` 下全部 3 个 Spark 侧接入文件（`legacy_illusion_bridge.py`、`spark_patch_tool.py`、`spark-npc-submodel.sh`）
+  - 根目录全部 `.bat` 快捷脚本、配置模板及 `docs/`、`SPARK_INTEGRATION.md`、`SPARK_UPGRADE_V3.md`、`HANDOFF.md`
+- **未直接改动原版 `Dear`（DGX Spark）仓库核心代码**：
+  - Spark 端原有 `Dear` 主对话、人设、记忆库、ASR/TTS 服务逻辑保持原样；仅通过 `spark_bundle/spark_patch_tool.py` 在 Spark 侧以独立路由 `/api/bridge/illusion/*` 挂载 `legacy_illusion_bridge.py` 进行桥接。
+
+
+---
+
+## 8. 当前实测观察与后续可继续优化方向
 
 1. **正在进行的 v5.1.0 实机验收关注点**：
    - 观察自定义房屋（如 `p_ai_hi_brickhouse07_00`）中双人共餐（`TakeEatPoint` -> `StartEatEvent`）、膝枕/单人椅休息兜底（`TakeBreakPoint` / 引导 `SearchBreak` + 自动归还 WASD）、独自进食（`SearchEatSpot (75)`）的动画与寻路流畅度。
