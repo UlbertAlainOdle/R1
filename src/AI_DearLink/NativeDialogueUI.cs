@@ -117,8 +117,11 @@ namespace DearLink.AI
 
             if (ev.keyCode == KeyCode.Escape)
             {
+                AgentActor closingGirl = activeGirl;
                 MarkEscapeSuppressed();
                 CloseInputBar();
+                if (closingGirl != null && PerceptionAndArbiter.HasActivePromptedInviteFor(closingGirl))
+                    PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(false, string.Empty);
                 ev.Use();
                 return true;
             }
@@ -234,8 +237,11 @@ namespace DearLink.AI
 
             if (UnityEngine.Input.GetKeyDown(KeyCode.Escape))
             {
+                AgentActor closingGirl = activeGirl;
                 MarkEscapeSuppressed();
                 CloseInputBar();
+                if (closingGirl != null && PerceptionAndArbiter.HasActivePromptedInviteFor(closingGirl))
+                    PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(false, string.Empty);
                 return;
             }
 
@@ -303,11 +309,26 @@ namespace DearLink.AI
                     return;
                 TouchDialogueActivity();
                 string speaker = string.IsNullOrEmpty(reply.SpeakerName) ? dispName : reply.SpeakerName;
+                if (!string.IsNullOrEmpty(reply.Action) && reply.Action.StartsWith("invite_", StringComparison.Ordinal))
+                {
+                    PerceptionAndArbiter.BeginProactiveFaceToFaceInvite(
+                        girl,
+                        girlKey,
+                        reply.Action,
+                        speaker,
+                        reply.ReplyText,
+                        reply.Emotion,
+                        reply.Blush,
+                        clip,
+                        reply.Choices);
+                    return;
+                }
+
                 IslandEventJournal.RecordDialogueExchange(girl, speaker, string.Empty, reply.ReplyText, reply.Action);
                 PerceptionAndArbiter.ApplyConversationalGameplayFeedback(girl, reply.Emotion, reply.Blush, reply.Action, false);
                 PresentReply(girl, speaker, reply.ReplyText, reply.Emotion, reply.Blush, clip, reply.Choices);
                 if (!string.IsNullOrEmpty(reply.Action) && reply.Action != "none")
-                    PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText);
+                    PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText, false);
             });
         }
 
@@ -355,8 +376,18 @@ namespace DearLink.AI
             activeSceneMode = sceneMode;
             openedAtFrame = Time.frameCount;
 
-            targetLabel.text = (sceneMode == "hscene" ? "耳畔私语「" : "对「") + activeDisplayName + "」说：";
-            statusHintLabel.text = "Enter 或点[发送]发出 ｜ 上方快捷词一键互动 ｜ 按住 V 语音 ｜ Esc 关闭";
+            bool hasPendingInvite = sceneMode == "island" && girl != null && PerceptionAndArbiter.HasActivePromptedInviteFor(girl);
+            if (hasPendingInvite)
+            {
+                string inviteDesc = PerceptionAndArbiter.GetActivePromptedInviteDesc(girl);
+                targetLabel.text = "「" + activeDisplayName + "」走到你面前邀请（" + inviteDesc + "）：";
+                statusHintLabel.text = "点上方 [✅ 好呀，带我去吧！] 自动跟随前往 ｜ 或直接打字回应 ｜ Esc 婉拒";
+            }
+            else
+            {
+                targetLabel.text = (sceneMode == "hscene" ? "耳畔私语「" : "对「") + activeDisplayName + "」说：";
+                statusHintLabel.text = "Enter 或点[发送]发出 ｜ 上方快捷词一键互动 ｜ 按住 V 语音 ｜ Esc 关闭";
+            }
             if (!barPanel.activeSelf)
                 inputField.text = string.Empty;
             barPanel.SetActive(true);
@@ -366,6 +397,13 @@ namespace DearLink.AI
 
             if (girl != null)
                 OrientGirlTowardPlayer(girl);
+        }
+
+        internal static void OpenPendingInvitePrompt(AgentActor girl, int girlKey)
+        {
+            if (girl == null || PerceptionAndArbiter.IsHSceneActive())
+                return;
+            OpenInputBarInternal(girl, girl.ChaControl, girl.CharaName, girlKey, "island");
         }
 
         internal static void CloseInputBar()
@@ -478,9 +516,29 @@ namespace DearLink.AI
 
             PerceptionAndArbiter.NotifyUserSpoke();
             TouchDialogueActivity();
-            waitingResponse = true;
             if (inputField != null)
                 inputField.text = string.Empty;
+
+            // Fast-path response when answering an active face-to-face invitation from Saya!
+            if (mode == "island" && girl != null && PerceptionAndArbiter.HasActivePromptedInviteFor(girl))
+            {
+                if (PerceptionAndArbiter.IsImmediateInviteAcceptUtterance(userText))
+                {
+                    MapUIContainer.AddLog("你", userText, null);
+                    CloseInputBar();
+                    PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(true, userText);
+                    return;
+                }
+                if (PerceptionAndArbiter.IsImmediateInviteDeclineUtterance(userText))
+                {
+                    MapUIContainer.AddLog("你", userText, null);
+                    CloseInputBar();
+                    PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(false, userText);
+                    return;
+                }
+            }
+
+            waitingResponse = true;
 
             // In H-scene or free walk, close input bar after send; inside active island comm, keep it ready!
             bool stayOpenInComm = mode == "island" && PerceptionAndArbiter.IsMapReady() && Map.Instance.Player.CommCompanion == girl;
@@ -539,10 +597,25 @@ namespace DearLink.AI
             }
 
             PresentReply(girl, speaker, reply.ReplyText, reply.Emotion, reply.Blush, voiceClip, reply.Choices);
+            if (girl != null && PerceptionAndArbiter.HasActivePromptedInviteFor(girl))
+            {
+                if (!PerceptionAndArbiter.IsImmediateInviteDeclineUtterance(effectiveUserText))
+                {
+                    CloseInputBar();
+                    PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(true, effectiveUserText);
+                    return;
+                }
+                CloseInputBar();
+                PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(false, effectiveUserText);
+                return;
+            }
+
             if (!string.IsNullOrEmpty(reply.Action) && reply.Action != "none" && girl != null)
             {
-                CloseInputBar();
-                PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText);
+                bool userConfirmed = PerceptionAndArbiter.DidUserInitiateOrConfirmInvite(effectiveUserText, reply.Action);
+                if (userConfirmed || !reply.Action.StartsWith("invite_", StringComparison.Ordinal))
+                    CloseInputBar();
+                PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText, userConfirmed);
             }
         }
 
@@ -794,7 +867,14 @@ namespace DearLink.AI
             }
 
             List<KeyValuePair<string, string>> chips = new List<KeyValuePair<string, string>>(4);
-            if (dynamicChoices != null && dynamicChoices.Count > 0)
+            bool hasPendingInvite = girl != null && PerceptionAndArbiter.HasActivePromptedInviteFor(girl);
+            if (hasPendingInvite)
+            {
+                chips.Add(new KeyValuePair<string, string>("✅ 好呀，带我去吧！", "__ACCEPT_PENDING_INVITE__"));
+                chips.Add(new KeyValuePair<string, string>("❌ 先不了，等会儿", "__DECLINE_PENDING_INVITE__"));
+            }
+
+            if (!hasPendingInvite && dynamicChoices != null && dynamicChoices.Count > 0)
             {
                 for (int i = 0; i < dynamicChoices.Count && chips.Count < 3; i++)
                 {
@@ -851,7 +931,12 @@ namespace DearLink.AI
                 crt.anchoredPosition = new Vector2(xOffset, 0f);
                 crt.sizeDelta = new Vector2(btnW, 0f);
                 Image cImg = chipObj.GetComponent<Image>();
-                cImg.color = new Color32(42, 54, 72, 228);
+                if (utter == "__ACCEPT_PENDING_INVITE__")
+                    cImg.color = new Color32(36, 126, 84, 242);
+                else if (utter == "__DECLINE_PENDING_INVITE__")
+                    cImg.color = new Color32(96, 52, 62, 232);
+                else
+                    cImg.color = new Color32(42, 54, 72, 228);
 
                 GameObject cTxtObj = new GameObject("Text", typeof(RectTransform), typeof(Text));
                 cTxtObj.transform.SetParent(chipObj.transform, false);
@@ -863,7 +948,9 @@ namespace DearLink.AI
                 Text ct = cTxtObj.GetComponent<Text>();
                 ct.font = uiFont;
                 ct.fontSize = 13;
-                ct.color = new Color32(215, 234, 255, 255);
+                ct.color = utter == "__ACCEPT_PENDING_INVITE__"
+                    ? new Color32(236, 255, 242, 255)
+                    : new Color32(215, 234, 255, 255);
                 ct.alignment = TextAnchor.MiddleCenter;
                 ct.text = label;
 
@@ -871,6 +958,18 @@ namespace DearLink.AI
                 btn.targetGraphic = cImg;
                 btn.onClick.AddListener(() =>
                 {
+                    if (utter == "__ACCEPT_PENDING_INVITE__")
+                    {
+                        CloseInputBar();
+                        PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(true, "好呀，带我去吧！");
+                        return;
+                    }
+                    if (utter == "__DECLINE_PENDING_INVITE__")
+                    {
+                        CloseInputBar();
+                        PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(false, "先不了，等会儿再说吧");
+                        return;
+                    }
                     if (!waitingResponse)
                         SubmitText(utter);
                 });
@@ -1075,8 +1174,11 @@ namespace DearLink.AI
                 new Vector2(36f, 36f),
                 () =>
                 {
+                    AgentActor closingGirl = activeGirl;
                     MarkEscapeSuppressed();
                     CloseInputBar();
+                    if (closingGirl != null && PerceptionAndArbiter.HasActivePromptedInviteFor(closingGirl))
+                        PerceptionAndArbiter.ConfirmPendingFaceToFaceInvite(false, string.Empty);
                 });
 
             barPanel.SetActive(false);

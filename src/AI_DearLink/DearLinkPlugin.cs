@@ -14,7 +14,7 @@ namespace DearLink.AI
     {
         public const string PluginGuid = "local.dear.ailink";
         public const string PluginName = "AI1116 Dear Link";
-        public const string PluginVersion = "5.0.1";
+        public const string PluginVersion = "5.1.0";
 
         internal static ManualLogSource Log;
         internal static ConfigEntry<bool> EnabledEntry;

@@ -42,7 +42,7 @@ function Ensure-BridgeDaemon {
         $status = Invoke-RestMethod -Uri 'http://127.0.0.1:18765/status' -TimeoutSec 2
     } catch { }
 
-    if ($null -eq $status -or $status.bridge_version -ne '5.0.0') {
+    if ($null -eq $status -or $status.bridge_version -ne '5.1.0') {
         $pyw = (Get-Command 'pythonw.exe' -ErrorAction SilentlyContinue)
         $py  = (Get-Command 'python.exe' -ErrorAction SilentlyContinue)
         if ($pyw) {

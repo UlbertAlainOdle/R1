@@ -35,7 +35,7 @@ import wave
 
 from mic_recorder import WinMMRecorder
 
-BRIDGE_VERSION = "5.0.0"
+BRIDGE_VERSION = "5.1.0"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_DIR = ROOT_DIR / "config"
@@ -131,7 +131,7 @@ PERSONALITY_LABELS = {
 }
 
 REFUSAL_RE = re.compile(
-    r"不想(?!拒绝)|不要|先不|待会再|等会再|改天|太累|没空|(?<!怎么)(?<!没法)(?<!无法)(?<!不想)(?<!不会)拒绝|算了|不用了|还太早|不太好吧"
+    r"不想(?!拒绝)|(?<!要)不要(?!紧|客气)|先不|待会再|等会再|改天|太累|没空|(?<!怎么)(?<!没法)(?<!无法)(?<!不想)(?<!不会)拒绝|算了|不用了|还太早|不太好吧"
 )
 PAST_QUERY_RE = re.compile(r"刚才|刚刚|之前|上次|记得|昨天|前天|亲密|缠绵|舒服|礼物|牵手|约会|约定|答应|做了什么|发生")
 HUNGER_TALK_RE = re.compile(r"饿|肚子|吃饭|吃点|填饱|食物")
@@ -192,11 +192,12 @@ def check_facility_compatible(action: str, nearby_facilities: list) -> bool:
 def degrade_missing_facility_action(action: str, nearby_facilities: list, dist_player: float) -> str:
     if check_facility_compatible(action, nearby_facilities):
         return action
+    # In v5.1+, C# `FindBestAgentActionPoint` / `FindBestPlayerDateActionPoint` / `ExecuteDirectEatIntent`
+    # searches the entire loaded NavMesh chunk across arbitrary distances and has safe stand-eat / chair
+    # fallbacks, so only degrade `search_cook` when genuinely out in the wild with no stove in 135m!
     if action == "search_cook":
         return "invite_eat" if dist_player <= 18.0 else "search_eat"
-    if action in ("search_sleep", "invite_sleep"):
-        return "invite_break" if dist_player <= 18.0 else "search_break"
-    return "none"
+    return action
 
 
 def enforce_relationship_plausibility(
@@ -264,9 +265,11 @@ def infer_action_from_turn(
     if u and DEFERRED_PROMISE_RE.search(u) and act != "stop_follow":
         return "none"
 
-    # Co-interaction upgrade when model picked solo eat/rest/sleep while inviting Doctor nearby
+    # Co-interaction upgrade & misrouted `gather_items` rescue when model talked about eating!
     if act != "none":
-        if dist_player <= 20.0 and any(k in r for k in ("一起", "陪我", "我们去", "一块")):
+        if act == "gather_items" and not REFUSAL_RE.search(r) and re.search(r"饿|吃饭|吃点|填饱肚子|吃东西|尝尝", r):
+            act = "invite_eat" if (dist_player <= 20.0 and any(k in r for k in ("一起", "陪我", "我们", "一块"))) else "search_eat"
+        if dist_player <= 20.0 and any(k in r for k in ("一起", "陪我", "我们去", "一块", "我们一起")):
             if act == "search_eat":
                 act = "invite_eat"
             elif act == "search_break":
@@ -325,11 +328,15 @@ def infer_action_from_turn(
             inferred = "date_pair_walk" if co_near else "none"
         elif re.search(r"(?:跟你|跟着你|陪你)[^，。！？]{0,5}(?:一起)?(?:走|去|逛|转)", r):
             inferred = "follow_player" if co_near else "approach_talk"
-        elif re.search(r"(?:我去|先去|想去|给你)[^，。！？]{0,6}(?:做饭|下厨|料理台|做点吃的|做顿饭)", r):
+        elif re.search(r"(?:我去|先去|想去|给你|准备去|该去)[^，。！？]{0,6}(?:做饭|下厨|料理台|做点吃的|做顿饭)", r):
             inferred = "search_cook"
-        elif re.search(r"(?:我去|先去|想去|去找)[^，。！？]{0,6}(?:吃饭|吃点|找点吃|吃的|填饱肚子|吃东西)", r):
-            inferred = "invite_eat" if (co_near and ("一起" in r or "陪我" in r)) else "search_eat"
-        elif re.search(r"(?:我去|先去|想去|去找)[^，。！？]{0,5}(?:喝口水|喝点水|喝水|找点喝)", r):
+        elif (
+            re.search(r"(?:我去|先去|想去|去找|准备去|该去|现在去)[^，。！？]{0,6}(?:吃饭|吃点|找点吃|吃的|填饱肚子|吃东西|用餐)", r)
+            or re.search(r"(?:肚子饿|好饿|有点饿)[^。！？]{0,14}(?:想吃饭|想吃点|去吃|找吃的|吃东西|填饱肚子)", r)
+            or re.search(r"(?:想吃饭|想吃点东西|去填饱肚子)(?:了|啦|呢|吧)?", r)
+        ):
+            inferred = "invite_eat" if (co_near and any(k in r for k in ("一起", "陪我", "我们", "一块"))) else "search_eat"
+        elif re.search(r"(?:我去|先去|想去|去找|准备去)[^，。！？]{0,5}(?:喝口水|喝点水|喝水|找点喝|喝杯)", r) or "想喝水" in r:
             inferred = "search_drink"
         elif re.search(r"(?:我去|先去|想去)[^，。！？]{0,5}(?:洗个?澡|冲个?澡|泡个?澡|沐浴)", r):
             inferred = "search_bath"
