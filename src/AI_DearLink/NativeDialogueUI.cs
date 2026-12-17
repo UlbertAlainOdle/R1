@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using AIChara;
 using AIProject;
 using AIProject.CaptionScript;
+using AIProject.Scene;
 using AIProject.UI;
 using HarmonyLib;
 using Manager;
@@ -45,7 +47,34 @@ namespace DearLink.AI
         private static int openedAtFrame = -100;
         private static int suppressEscUntilFrame = -100;
         private static float suppressEscUntilUnscaled = -100f;
+        private static int suppressGameKeysUntilFrame = -100;
         private static float lastDialogueActivityUnscaled = -999f;
+
+        // Cursor & third-party first-person camera (`AI_PovX.dll`) sync while UI input lock is active
+        private static bool wasInputLockActive;
+        private static bool povXChecked;
+        private static FieldInfo povXShowCursorField;
+        private static bool savedPovXShowCursor;
+
+        internal static bool IsInputLockActive
+        {
+            get
+            {
+                if (DearLinkPlugin.EnabledEntry == null || !DearLinkPlugin.EnabledEntry.Value)
+                    return false;
+                return IsBarOpen || DearLinkPanel.IsOpen || Time.frameCount <= suppressGameKeysUntilFrame;
+            }
+        }
+
+        internal static bool ShouldUnlockCursor
+        {
+            get
+            {
+                if (DearLinkPlugin.EnabledEntry == null || !DearLinkPlugin.EnabledEntry.Value)
+                    return false;
+                return IsBarOpen || DearLinkPanel.IsOpen;
+            }
+        }
 
         internal static float LastDialogueActivityUnscaled
         {
@@ -176,8 +205,70 @@ namespace DearLink.AI
             inputField.ActivateInputField();
         }
 
+        private static void SyncCursorAndPovXState()
+        {
+            bool unlockNow = ShouldUnlockCursor;
+            if (!povXChecked)
+            {
+                povXChecked = true;
+                try
+                {
+                    Type povCtrl = AccessTools.TypeByName("AI_PovX.Controller");
+                    if (povCtrl != null)
+                        povXShowCursorField = AccessTools.Field(povCtrl, "showCursor");
+                }
+                catch
+                {
+                }
+            }
+
+            if (unlockNow && !wasInputLockActive)
+            {
+                wasInputLockActive = true;
+                if (povXShowCursorField != null)
+                {
+                    try
+                    {
+                        savedPovXShowCursor = (bool)povXShowCursorField.GetValue(null);
+                        povXShowCursorField.SetValue(null, true);
+                    }
+                    catch
+                    {
+                    }
+                }
+                Cursor.lockState = CursorLockMode.None;
+                Cursor.visible = true;
+            }
+            else if (unlockNow)
+            {
+                if (povXShowCursorField != null)
+                {
+                    try { povXShowCursorField.SetValue(null, true); } catch { }
+                }
+                if (Cursor.lockState != CursorLockMode.None)
+                    Cursor.lockState = CursorLockMode.None;
+                if (!Cursor.visible)
+                    Cursor.visible = true;
+            }
+            else if (wasInputLockActive)
+            {
+                wasInputLockActive = false;
+                if (povXShowCursorField != null)
+                {
+                    try { povXShowCursorField.SetValue(null, savedPovXShowCursor); } catch { }
+                }
+            }
+        }
+
+        internal static void EnforceCursorInLateUpdate()
+        {
+            SyncCursorAndPovXState();
+        }
+
         internal static void Tick()
         {
+            SyncCursorAndPovXState();
+
             if (releaseHotkeyShieldAtFrame > 0 && Time.frameCount > releaseHotkeyShieldAtFrame)
             {
                 releaseHotkeyShieldAtFrame = -100;
@@ -203,15 +294,13 @@ namespace DearLink.AI
             if (!IsBarOpen)
                 return;
 
-            // Ensure mouse cursor stays unlocked & visible even if `AI_PovX.dll` first-person mode is active,
-            // and keep `InputField` selected so `BepInEx.InputHotkeyBlock` blocks `HideAllUI` (Space),
-            // `AgentTrainer` (KeypadEnter), `CareBairPackage` (W/D/Tab), and `AI_PovX` (, / . / Z)!
-            if (!Cursor.visible || Cursor.lockState != CursorLockMode.None)
-            {
-                Cursor.visible = true;
-                Cursor.lockState = CursorLockMode.None;
-            }
-            if (inputField != null && EventSystem.current != null && EventSystem.current.currentSelectedGameObject != inputField.gameObject)
+            // Keep `InputField` selected ONLY when nothing else (like a QuickChip or Send/Close button)
+            // is actively clicked/selected, so mouse clicks on chips above the bar work on the first click!
+            if (inputField != null
+                && EventSystem.current != null
+                && EventSystem.current.currentSelectedGameObject == null
+                && !UnityEngine.Input.GetMouseButton(0)
+                && !UnityEngine.Input.GetMouseButton(1))
             {
                 FocusInputField();
             }
@@ -411,6 +500,8 @@ namespace DearLink.AI
             bool wasOpen = barPanel != null && barPanel.activeSelf;
             if (barPanel != null)
                 barPanel.SetActive(false);
+            if (wasOpen)
+                suppressGameKeysUntilFrame = Time.frameCount + 2;
             if (EventSystem.current != null)
             {
                 // Hold `BepInEx.InputHotkeyBlock`'s `InputField` check for 1 extra frame so closing via
@@ -612,10 +703,20 @@ namespace DearLink.AI
 
             if (!string.IsNullOrEmpty(reply.Action) && reply.Action != "none" && girl != null)
             {
-                bool userConfirmed = PerceptionAndArbiter.DidUserInitiateOrConfirmInvite(effectiveUserText, reply.Action);
-                if (userConfirmed || !reply.Action.StartsWith("invite_", StringComparison.Ordinal))
+                bool userRequestedOrConfirmed = PerceptionAndArbiter.DidUserInitiateOrConfirmInvite(effectiveUserText, reply.Action);
+                bool userExplicitAction = PerceptionAndArbiter.DidUserExplicitlyRequestAnyAction(effectiveUserText, reply.Action);
+
+                // Single-Transaction Guard (v5.2): if the player and girl are ALREADY mid-activity
+                // (following, eating together, resting, sleeping, or executing an agreed action),
+                // casual dialogue MUST NOT spawn a competing second invitation or yank her away!
+                bool ongoingCoEvent = PerceptionAndArbiter.IsBusyInActiveCoActivity(girl, girlKey);
+                bool isCancelOrOverride = reply.Action == "stop_follow" || reply.Action == "release_to_native" || userExplicitAction;
+                if (ongoingCoEvent && !isCancelOrOverride)
+                    return;
+
+                if (userRequestedOrConfirmed || !reply.Action.StartsWith("invite_", StringComparison.Ordinal))
                     CloseInputBar();
-                PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText, userConfirmed);
+                PerceptionAndArbiter.ScheduleOrExecuteIntent(girl, girlKey, reply.Action, speaker, reply.ReplyText, userRequestedOrConfirmed);
             }
         }
 
@@ -1292,14 +1393,218 @@ namespace DearLink.AI
         }
     }
 
+    // =========================================================================
+    // Complete Cursor Unlock & Game Input Isolation Patches (v5.2):
+    // When our dialogue input bar or control panel is open, cleanly detach the
+    // mouse from the crosshair (`MapScene.IsCursorLock` + `GameCursor.MouseLocked`),
+    // freeze camera rotation (`CustomAxisState` reads `Manager.Input.State`), and
+    // block ALL game movement / Shift / WASD / Action / System hotkeys without
+    // mutating `Manager.Input._state`!
+    // =========================================================================
+    [HarmonyPatch(typeof(MapScene), "IsCursorLock", MethodType.Getter)]
+    internal static class UnlockCursorOnDearUiPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.ShouldUnlockCursor)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(GameCursor), "MouseLocked", MethodType.Setter)]
+    internal static class BlockGameCursorLockPatch
+    {
+        private static void Prefix(ref bool value)
+        {
+            if (NativeDialogueUI.ShouldUnlockCursor && value)
+                value = false;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "State", MethodType.Getter)]
+    internal static class BlockInputStateWhileTypingPatch
+    {
+        private static bool Prefix(ref Manager.Input.ValidType __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = Manager.Input.ValidType.None;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "SendPressedSystemEvent")]
+    internal static class BlockSystemInputEventWhileTypingPatch
+    {
+        private static bool Prefix()
+        {
+            return !NativeDialogueUI.IsInputLockActive;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "SendPressedActionEventToSelectedObject")]
+    internal static class BlockActionInputEventWhileTypingPatch
+    {
+        private static bool Prefix()
+        {
+            return !NativeDialogueUI.IsInputLockActive;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "MoveAxis", MethodType.Getter)]
+    internal static class BlockMoveAxisWhileTypingPatch
+    {
+        private static bool Prefix(ref Vector2 __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = Vector2.zero;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "CameraAxis", MethodType.Getter)]
+    internal static class BlockCameraAxisWhileTypingPatch
+    {
+        private static bool Prefix(ref Vector2 __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = Vector2.zero;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "MouseAxis", MethodType.Getter)]
+    internal static class BlockMouseAxisWhileTypingPatch
+    {
+        private static bool Prefix(ref Vector2 __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = Vector2.zero;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "LeftStickAxis", MethodType.Getter)]
+    internal static class BlockLeftStickAxisWhileTypingPatch
+    {
+        private static bool Prefix(ref Vector2 __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = Vector2.zero;
+                return false;
+            }
+            return true;
+        }
+    }
+
     [HarmonyPatch(typeof(Manager.Input), "IsPressedCancel")]
     internal static class BlockInputCancelOnEscapePatch
     {
         private static bool Prefix(ref bool __result)
         {
-            if (NativeDialogueUI.ShouldSuppressEscape)
+            if (NativeDialogueUI.ShouldSuppressEscape || NativeDialogueUI.IsInputLockActive)
             {
                 __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedAction")]
+    internal static class BlockInputActionWhileTypingPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedSubmit")]
+    internal static class BlockInputSubmitWhileTypingPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedHorizontal")]
+    internal static class BlockInputHorizontalWhileTypingPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedVertical")]
+    internal static class BlockInputVerticalWhileTypingPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "GetAnyDown")]
+    internal static class BlockInputAnyDownWhileTypingPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "ScrollValue")]
+    internal static class BlockInputScrollWhileTypingPatch
+    {
+        private static bool Prefix(ref float __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = 0f;
                 return false;
             }
             return true;
@@ -1311,9 +1616,191 @@ namespace DearLink.AI
     {
         private static bool Prefix(KeyCode key, ref bool __result)
         {
-            if (key == KeyCode.Escape && NativeDialogueUI.ShouldSuppressEscape)
+            if (NativeDialogueUI.IsInputLockActive || (key == KeyCode.Escape && NativeDialogueUI.ShouldSuppressEscape))
             {
                 __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedKey", new Type[] { typeof(ActionID) })]
+    internal static class BlockInputPressedKeyActionIdPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedKey", new Type[] { typeof(string) })]
+    internal static class BlockInputPressedKeyStringPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsPressedKey", new Type[] { typeof(int) })]
+    internal static class BlockInputPressedKeyIntPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsDown", new Type[] { typeof(KeyCode) })]
+    internal static class BlockInputDownKeyCodePatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsDown", new Type[] { typeof(ActionID) })]
+    internal static class BlockInputDownActionIdPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsDown", new Type[] { typeof(string) })]
+    internal static class BlockInputDownStringPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "IsDown", new Type[] { typeof(int) })]
+    internal static class BlockInputDownIntPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = false;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "GetAxis", new Type[] { typeof(ActionID) })]
+    internal static class BlockInputGetAxisActionIdPatch
+    {
+        private static bool Prefix(ref float __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = 0f;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "GetAxis", new Type[] { typeof(string) })]
+    internal static class BlockInputGetAxisStringPatch
+    {
+        private static bool Prefix(ref float __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = 0f;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "GetAxis", new Type[] { typeof(int) })]
+    internal static class BlockInputGetAxisIntPatch
+    {
+        private static bool Prefix(ref float __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = 0f;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "GetAxisRaw", new Type[] { typeof(ActionID) })]
+    internal static class BlockInputGetAxisRawActionIdPatch
+    {
+        private static bool Prefix(ref float __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = 0f;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "GetAxisRaw", new Type[] { typeof(string) })]
+    internal static class BlockInputGetAxisRawStringPatch
+    {
+        private static bool Prefix(ref float __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = 0f;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(Manager.Input), "GetAxisRaw", new Type[] { typeof(int) })]
+    internal static class BlockInputGetAxisRawIntPatch
+    {
+        private static bool Prefix(ref float __result)
+        {
+            if (NativeDialogueUI.IsInputLockActive)
+            {
+                __result = 0f;
                 return false;
             }
             return true;

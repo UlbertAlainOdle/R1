@@ -35,7 +35,7 @@ import wave
 
 from mic_recorder import WinMMRecorder
 
-BRIDGE_VERSION = "5.1.0"
+BRIDGE_VERSION = "5.2.0"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_DIR = ROOT_DIR / "config"
@@ -257,6 +257,7 @@ def infer_action_from_turn(
     p_state = perc.get("player_state") or {}
     s_state = perc.get("self_state") or {}
     dist_player = float(p_state.get("distance_m") or s_state.get("distance_to_player_m") or 12.0)
+    in_ongoing_event = bool(p_state.get("in_ongoing_event", False) or s_state.get("busy_in_transaction", False))
 
     r = (reply_text or "").strip()
     u = "" if (user_msg or "").startswith("[PROACTIVE") else (user_msg or "").strip()
@@ -264,6 +265,17 @@ def infer_action_from_turn(
     # Do not trigger immediate movement if this turn is explicitly a deferred "after I finish X" promise!
     if u and DEFERRED_PROMISE_RE.search(u) and act != "stop_follow":
         return "none"
+
+    # Single-Transaction Guard (v5.2): while an active co-interaction (Follow / DateEat / DateBreak /
+    # DateSleep / pending invite) is ALREADY underway, suppress non-explicit LLM actions unless the
+    # player explicitly asked to cancel/stop or switch!
+    if in_ongoing_event:
+        if u and any(k in u for k in ("别跟", "不用跟", "自己去玩", "自由活动", "解散", "不用陪", "停下", "先不去了", "取消")):
+            return "stop_follow"
+        if not u or not any(
+            k in u for k in ("一起", "陪我", "跟我", "牵手", "去吃", "去做饭", "去洗澡", "去睡", "去休息", "亲热", "换个地方")
+        ):
+            return "none"
 
     # Co-interaction upgrade & misrouted `gather_items` rescue when model talked about eating!
     if act != "none":
@@ -999,8 +1011,10 @@ class BridgeState:
             self.event_ledger.ingest_structured_events(focus_name, snapshot.get("structured_events") or [])
 
         p_state = (snapshot.get("player_state") or {}) if isinstance(snapshot, dict) else {}
+        s_state = (snapshot.get("self_state") or {}) if isinstance(snapshot, dict) else {}
         dist_player = float(p_state.get("distance_m") or 99.0)
         player_busy = bool(p_state.get("is_busy_focused", False))
+        in_ongoing_event = bool(p_state.get("in_ongoing_event", False) or s_state.get("busy_in_transaction", False))
         facilities = (snapshot.get("nearby_facilities") or []) if isinstance(snapshot, dict) else []
         unanswered_cnt = 0
 
@@ -1032,8 +1046,16 @@ class BridgeState:
                             say_txt = ""
                             cmd["say"] = ""
 
+                        # Never emit a background action while an ongoing co-event or transaction is active!
+                        if in_ongoing_event:
+                            act = "none"
+                            cmd["action"] = "none"
+                            if say_txt:
+                                say_txt = ""
+                                cmd["say"] = ""
+
                         # Co-Interaction Game Design Upgrade: if Doctor is nearby (<=16m) & idle, prefer inviting Doctor!
-                        if dist_player <= 16.0 and not player_busy and unanswered_cnt == 0:
+                        if dist_player <= 16.0 and not player_busy and not in_ongoing_event and unanswered_cnt == 0:
                             if act == "search_eat" and check_facility_compatible("invite_eat", facilities):
                                 act = "invite_eat"
                                 cmd["action"] = act
@@ -1060,7 +1082,8 @@ class BridgeState:
                                 cmd["audio_url"] = f"http://127.0.0.1:{listen_port}/audio/{aid}.wav"
                         if act != "none" or say_txt or cmd.get("switch_focus_to"):
                             queued.append(cmd)
-                return {"ok": True, "commands": queued}
+                            break  # Single-transaction cap: never dispatch multiple commands in one perception cycle!
+                return {"ok": True, "commands": queued[:1]}
             except Exception:
                 pass
 

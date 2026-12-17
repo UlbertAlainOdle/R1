@@ -98,7 +98,7 @@ namespace DearLink.AI
 
     internal static class BridgeClient
     {
-        internal const string ExpectedBridgeVersion = "5.1.0";
+        internal const string ExpectedBridgeVersion = "5.2.0";
         private static string dearLinkRootDir;
         private static string bridgeScriptPath;
         private static string outboxFallbackDir;

@@ -62,6 +62,8 @@ namespace DearLink.AI
         public float StartedUnscaledTime;
         public float ExpiresUnscaledTime;
         public float NextRepathUnscaledTime;
+        public float LastApproachProgressTime;
+        public Vector3 LastApproachProgressPos;
     }
 
     internal static class PerceptionAndArbiter
@@ -73,6 +75,8 @@ namespace DearLink.AI
         private const float LeaseArrivalGraceSeconds = 3.2f;
         private const float StallWindowScaledSeconds = 12f;
         private const float StallMinMoveMeters = 0.35f;
+        private const float UnsolicitedInviteCooldownSeconds = 65f;
+        private const float AutonomousActionCooldownSeconds = 25f;
         private const float PerceptionSyncIntervalUnscaled = 6f;
         private const float FeelingRepeatCooldownSeconds = 600f; // 10 min sensory adaptation cooldown
 
@@ -92,6 +96,8 @@ namespace DearLink.AI
         private static readonly NavMeshPath SharedPathCheck = new NavMeshPath();
         private static PendingFaceToFaceInvite activePendingInvite;
         private static int guidedPlayerFollowActorKey = -1;
+        private static float lastInviteActivityUnscaled = -999f;
+        private static float lastAutonomousActionUnscaled = -999f;
 
         private static Vector3 lastPlayerPos;
         private static Vector3 recentPlayerMoveDelta;
@@ -930,6 +936,64 @@ namespace DearLink.AI
             }
         }
 
+        internal static bool IsBusyInActiveCoActivity(AgentActor girl, int actorKey)
+        {
+            if (!IsMapReady())
+                return false;
+            PlayerActor player = Map.Instance.Player;
+            if (activePendingInvite != null)
+                return true;
+            if (PendingCommActions.Count > 0)
+                return true;
+            if (IslandEventJournal.IsPlayerInOngoingCoEvent(player))
+                return true;
+            if (girl != null)
+            {
+                if (IsInActiveCoDateLead(girl, player))
+                    return true;
+                if (girl.CurrentPoint != null
+                    && (girl.EventKey == AIProject.EventType.Eat
+                        || girl.EventKey == AIProject.EventType.Drink
+                        || girl.EventKey == AIProject.EventType.Cook
+                        || girl.EventKey == AIProject.EventType.Bath
+                        || girl.EventKey == AIProject.EventType.Sleep))
+                    return true;
+                if (actorKey >= 0 && ActiveLeases.ContainsKey(actorKey))
+                    return true;
+            }
+            return false;
+        }
+
+        internal static bool DidUserExplicitlyRequestAnyAction(string userUtterance, string action)
+        {
+            if (string.IsNullOrEmpty(userUtterance) || string.IsNullOrEmpty(action) || action == "none")
+                return false;
+            string u = userUtterance.Trim();
+            if (u.StartsWith("[PROACTIVE", StringComparison.Ordinal) || IsImmediateInviteDeclineUtterance(u))
+                return false;
+            if (action == "stop_follow" || action == "release_to_native")
+                return ContainsAny(u, new[] { "别跟", "不用跟", "自由活动", "解散", "不用陪", "停下", "取消", "先不去" });
+            if (action.StartsWith("invite_", StringComparison.Ordinal))
+                return DidUserInitiateOrConfirmInvite(u, action);
+            if (action == "follow_player" || action == "date_pair_walk")
+                return ContainsAny(u, new[] { "跟我", "跟着我", "陪我走", "牵手", "散步", "一起走", "同行", "带我去" });
+            if (action == "search_eat")
+                return ContainsAny(u, new[] { "去吃", "吃点", "吃饭", "找吃的", "填饱" });
+            if (action == "search_cook")
+                return ContainsAny(u, new[] { "做饭", "料理", "下厨", "做点吃的" });
+            if (action == "search_drink")
+                return ContainsAny(u, new[] { "喝水", "喝点", "喝杯" });
+            if (action == "search_bath")
+                return ContainsAny(u, new[] { "洗澡", "泡澡", "冲澡", "沐浴" });
+            if (action == "search_sleep")
+                return ContainsAny(u, new[] { "睡觉", "睡一觉", "上床", "去睡" });
+            if (action == "search_break")
+                return ContainsAny(u, new[] { "休息", "歇会", "坐下", "坐会" });
+            if (action == "pet_animal")
+                return ContainsAny(u, new[] { "猫", "小动物", "逗逗", "摸摸" });
+            return false;
+        }
+
         internal static bool HasActivePromptedInviteFor(AgentActor girl)
         {
             return activePendingInvite != null
@@ -1039,6 +1103,15 @@ namespace DearLink.AI
             if (inviteIntent == "invite_h" && (!autoAcceptOnArrival || !IsIntimatePartner(girl)))
                 return;
 
+            // Single-transaction & cooldown guard for unsolicited proactive/autonomous invites!
+            if (!autoAcceptOnArrival)
+            {
+                if (activePendingInvite != null || PendingCommActions.Count > 0 || IslandEventJournal.IsPlayerInOngoingCoEvent(player) || IsInActiveCoDateLead(girl, player))
+                    return;
+                if ((Time.unscaledTime - lastInviteActivityUnscaled) < UnsolicitedInviteCooldownSeconds)
+                    return;
+            }
+
             // Verify a reachable co-interaction destination actually exists before approaching to invite!
             if (!CanResolveInviteDestination(girl, player, inviteIntent))
             {
@@ -1051,22 +1124,44 @@ namespace DearLink.AI
                 return;
             }
 
+            // Verify NavMesh reachability to the player BEFORE starting an approach so she never walks into cliffs/water!
+            float dist = Vector3.Distance(girl.Position, player.Position);
+            if (dist > 2.9f)
+            {
+                try
+                {
+                    NavMeshAgent checkNav = girl.NavMeshAgent;
+                    if (checkNav != null && checkNav.enabled && checkNav.isOnNavMesh)
+                    {
+                        if (!checkNav.CalculatePath(player.Position, SharedPathCheck) || SharedPathCheck.status != NavMeshPathStatus.PathComplete)
+                        {
+                            if (!autoAcceptOnArrival)
+                                return;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
             if (actorKey < 0)
                 actorKey = FindActorKey(girl);
 
             if (player.CommCompanion == girl)
                 ExitCommunicationCleanly(girl);
 
-            float dist = Vector3.Distance(girl.Position, player.Position);
             if (autoAcceptOnArrival && dist <= 3.5f)
             {
                 activePendingInvite = null;
+                lastInviteActivityUnscaled = Time.unscaledTime;
                 ExecuteConfirmedPlayerAbductInvite(girl, actorKey, player, inviteIntent);
                 return;
             }
 
             CancelPendingFaceToFaceInvite(false);
             ActiveLeases.Remove(actorKey);
+            lastInviteActivityUnscaled = Time.unscaledTime;
 
             // Preempt her previous task & set her walking directly toward the player!
             PreemptCurrentActivityForNewIntent(girl, Desire.Type.Lonely);
@@ -1096,7 +1191,9 @@ namespace DearLink.AI
                 ArrivedAndPrompted = false,
                 StartedUnscaledTime = Time.unscaledTime,
                 ExpiresUnscaledTime = Time.unscaledTime + 30f,
-                NextRepathUnscaledTime = 0f
+                NextRepathUnscaledTime = 0f,
+                LastApproachProgressTime = Time.unscaledTime,
+                LastApproachProgressPos = girl.Position
             };
 
             // Run immediately once so if she is already <= 2.7m from the player, the prompt opens on this frame!
@@ -1128,11 +1225,19 @@ namespace DearLink.AI
 
             if (!inv.ArrivedAndPrompted)
             {
+                // Abort politely if player entered an ongoing event or busy task while she was walking over
+                if (!inv.AutoAcceptOnArrival && IslandEventJournal.IsPlayerBusyWithFocusedTask(player))
+                {
+                    CancelPendingFaceToFaceInvite(true);
+                    return;
+                }
+
                 if (dist <= 2.75f)
                 {
                     // She physically reached the player! Stop right in front of him and face him.
                     try
                     {
+                        inv.Girl.IsRunning = false;
                         if (nav != null && nav.enabled && nav.isOnNavMesh)
                         {
                             nav.ResetPath();
@@ -1150,6 +1255,7 @@ namespace DearLink.AI
                     if (inv.AutoAcceptOnArrival)
                     {
                         activePendingInvite = null;
+                        lastInviteActivityUnscaled = Time.unscaledTime;
                         ExecuteConfirmedPlayerAbductInvite(inv.Girl, inv.ActorKey, player, inv.Intent);
                         return;
                     }
@@ -1169,16 +1275,35 @@ namespace DearLink.AI
                     return;
                 }
 
-                // Drive her NavMeshAgent smoothly toward the player every 0.25s
+                // Stall detection during approach: cancel cleanly if blocked by wall/door for > 8s
+                if (Vector3.Distance(inv.Girl.Position, inv.LastApproachProgressPos) >= 0.30f)
+                {
+                    inv.LastApproachProgressPos = inv.Girl.Position;
+                    inv.LastApproachProgressTime = Time.unscaledTime;
+                }
+                else if ((Time.unscaledTime - inv.LastApproachProgressTime) >= 8.0f)
+                {
+                    CancelPendingFaceToFaceInvite(true);
+                    return;
+                }
+
+                // Drive her NavMeshAgent smoothly toward the player every 0.25s with natural jog/walk pace
                 if (Time.unscaledTime >= inv.NextRepathUnscaledTime)
                 {
                     inv.NextRepathUnscaledTime = Time.unscaledTime + 0.25f;
                     try
                     {
+                        inv.Girl.IsRunning = (dist > 5.0f);
                         inv.Girl.ActivateNavMeshAgent();
                         nav = inv.Girl.NavMeshAgent;
                         if (nav != null && nav.enabled && nav.isOnNavMesh)
                         {
+                            if (nav.speed < 1.2f && GameResources.IsInstance() && GameResources.Instance.LocomotionProfile != null)
+                            {
+                                nav.speed = inv.Girl.IsRunning
+                                    ? GameResources.Instance.LocomotionProfile.AgentSpeed.runSpeed
+                                    : GameResources.Instance.LocomotionProfile.AgentSpeed.walkSpeed;
+                            }
                             nav.isStopped = false;
                             nav.SetDestination(player.Position);
                         }
@@ -1218,6 +1343,7 @@ namespace DearLink.AI
 
             PendingFaceToFaceInvite inv = activePendingInvite;
             activePendingInvite = null;
+            lastInviteActivityUnscaled = Time.unscaledTime;
 
             AgentActor girl = inv.Girl;
             int actorKey = inv.ActorKey;
@@ -1264,10 +1390,12 @@ namespace DearLink.AI
                 return;
             AgentActor girl = activePendingInvite.Girl;
             activePendingInvite = null;
+            lastInviteActivityUnscaled = Time.unscaledTime;
             if (restoreNormalBehavior && girl != null && IsMapReady())
             {
                 try
                 {
+                    girl.IsRunning = false;
                     NavMeshAgent nav = girl.NavMeshAgent;
                     if (nav != null && nav.enabled && nav.isOnNavMesh)
                         nav.isStopped = false;
@@ -1734,9 +1862,13 @@ namespace DearLink.AI
                 ? IslandEventJournal.DescribeLivePlayerActivity(player)
                 : (dist <= 24f ? "与博士之间有墙壁或高低地形阻隔，暂时看不见博士具体在做什么" : "距离超过视线范围，暂时看不清博士在做什么");
             bool busy = IslandEventJournal.IsPlayerBusyWithFocusedTask(player);
+            bool inOngoingCoEvent = IslandEventJournal.IsPlayerInOngoingCoEvent(player)
+                || activePendingInvite != null
+                || PendingCommActions.Count > 0
+                || IsInActiveCoDateLead(observer, player);
             bool pIndoors = IsUnderRoofOrIndoors(player.Position, player);
 
-            StringBuilder sb = new StringBuilder(340);
+            StringBuilder sb = new StringBuilder(380);
             sb.Append("{")
               .Append("\"distance_m\":").Append(distStr).Append(",")
               .Append("\"zone\":\"").Append(BridgeClient.JsonEscape(zone)).Append("\",")
@@ -1744,6 +1876,7 @@ namespace DearLink.AI
               .Append("\"is_indoors\":").Append(pIndoors ? "true" : "false").Append(",")
               .Append("\"relative_orientation\":\"").Append(BridgeClient.JsonEscape(orient)).Append("\",")
               .Append("\"is_busy_focused\":").Append(busy ? "true" : "false").Append(",")
+              .Append("\"in_ongoing_event\":").Append(inOngoingCoEvent ? "true" : "false").Append(",")
               .Append("\"current_activity\":\"").Append(BridgeClient.JsonEscape(liveAct)).Append("\"")
               .Append("}");
             return sb.ToString();
@@ -1808,9 +1941,15 @@ namespace DearLink.AI
         {
             if (actor == null || actor.AgentData == null)
                 return false;
+            if (activePendingInvite != null || PendingCommActions.Count > 0)
+                return false;
+            if (IslandEventJournal.IsPlayerInOngoingCoEvent(player) || IsInActiveCoDateLead(actor, player))
+                return false;
             if (player != null && player.CommCompanion == actor)
                 return false;
             if (ActiveLeases.ContainsKey(actorKey))
+                return false;
+            if ((Time.unscaledTime - lastAutonomousActionUnscaled) < AutonomousActionCooldownSeconds)
                 return false;
 
             State.Type st = actor.StateType;
@@ -1933,6 +2072,8 @@ namespace DearLink.AI
                   .Append("\"is_sick\":").Append(isSick ? "true" : "false").Append(",");
             }
 
+            int girlKey = FindActorKey(girl);
+            bool busyTx = IsBusyInActiveCoActivity(girl, girlKey);
             sb.Append("\"phase\":").Append(phase).Append(",")
               .Append("\"relationship_stage\":\"").Append(phaseDesc).Append("\",")
               .Append("\"favor\":").Append(favor).Append(",")
@@ -1941,6 +2082,7 @@ namespace DearLink.AI
               .Append("\"instinct\":").Append(instinct).Append(",")
               .Append("\"sociability\":").Append(sociability).Append(",")
               .Append("\"is_paired_with_player\":").Append(isPaired ? "true" : "false").Append(",")
+              .Append("\"busy_in_transaction\":").Append(busyTx ? "true" : "false").Append(",")
               .Append("\"distance_to_player_m\":").Append(distPlayer).Append(",")
               .Append("\"current_activity\":\"").Append(BridgeClient.JsonEscape(DescribeActivity(girl))).Append("\"");
             if (!string.IsNullOrEmpty(wishItem))
@@ -2497,6 +2639,68 @@ namespace DearLink.AI
             return bestPreferred != null ? bestPreferred : bestFallback;
         }
 
+        private static bool HasAnyHPointOnCurrentMap()
+        {
+            try
+            {
+                if (!GameResources.IsInstance() || GameResources.Instance.HSceneTable == null || GameResources.Instance.HSceneTable.hPointLists == null)
+                    return false;
+                HPointList list;
+                if (!GameResources.Instance.HSceneTable.hPointLists.TryGetValue(Map.Instance.MapID, out list) || list == null || list.lst == null)
+                    return false;
+                foreach (KeyValuePair<int, List<HPoint>> kv in list.lst)
+                {
+                    if (kv.Value != null && kv.Value.Count > 0)
+                        return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static AnimalBase FindBestPettableAnimal(AgentActor girl)
+        {
+            try
+            {
+                if (girl == null || !Singleton<Manager.AnimalManager>.IsInstance())
+                    return null;
+                List<AnimalBase> animals = Singleton<Manager.AnimalManager>.Instance.Animals;
+                if (animals == null || animals.Count == 0)
+                    return null;
+
+                AnimalBase best = null;
+                float bestDist = 48f;
+                Vector3 origin = girl.Position;
+                NavMeshAgent nav = girl.NavMeshAgent;
+
+                for (int i = 0; i < animals.Count; i++)
+                {
+                    AnimalBase a = animals[i];
+                    if (a == null || !a.gameObject.activeInHierarchy)
+                        continue;
+                    if (a.CurrentState == AnimalState.WithAgent || a.CurrentState == AnimalState.WithPlayer)
+                        continue;
+                    float d = Vector3.Distance(origin, a.Position);
+                    if (d >= bestDist)
+                        continue;
+                    if (nav != null && nav.enabled && nav.isOnNavMesh)
+                    {
+                        if (!nav.CalculatePath(a.Position, SharedPathCheck) || SharedPathCheck.status != NavMeshPathStatus.PathComplete)
+                            continue;
+                    }
+                    bestDist = d;
+                    best = a;
+                }
+                return best;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static bool CanResolveInviteDestination(AgentActor girl, PlayerActor player, string inviteIntent)
         {
             if (girl == null || player == null)
@@ -2508,7 +2712,7 @@ namespace DearLink.AI
             if (inviteIntent == "invite_break")
                 return FindBestHizamakuraActionPoint(girl) != null || FindBestAgentActionPoint(girl, AIProject.EventType.Break) != null;
             if (inviteIntent == "invite_h")
-                return IsIntimatePartner(girl);
+                return IsIntimatePartner(girl) && HasAnyHPointOnCurrentMap();
             return false;
         }
 
@@ -2588,7 +2792,7 @@ namespace DearLink.AI
 
                 if (inviteIntent == "invite_h")
                 {
-                    if (!IsIntimatePartner(girl))
+                    if (!IsIntimatePartner(girl) || !HasAnyHPointOnCurrentMap())
                         return false;
 
                     PreemptCurrentActivityForNewIntent(girl, Desire.Type.H);
@@ -2601,7 +2805,17 @@ namespace DearLink.AI
                     guidedPlayerFollowActorKey = -1;
                     girl.ChangeBehavior(Desire.ActionType.TakeHPoint);
 
-                    ActiveLeases.Remove(actorKey);
+                    ActiveLeases[actorKey] = new ActionLease
+                    {
+                        ActorKey = actorKey,
+                        Intent = "invite_h",
+                        TargetMode = Desire.ActionType.TakeHPoint,
+                        IsExplicitDialogue = true,
+                        StartedUnscaledTime = Time.unscaledTime,
+                        ExpiresUnscaledTime = Time.unscaledTime + LeaseDurationSeconds,
+                        LastProgressScaledTime = Time.time,
+                        LastProgressPos = girl.Position
+                    };
                     MapUIContainer.AddNotify("「" + girl.CharaName + "」正牵引你前往私密处亲近（自动跟随中）");
                     IslandEventJournal.RecordSharedPlayerEvent(girl.CharaName, "牵起博士的手一起前往私密处亲热", 0.88f, 120f);
                     return true;
@@ -3266,18 +3480,52 @@ namespace DearLink.AI
                 }
 
                 ActionPoint directPoint = null;
-                if (prebindEvent != (AIProject.EventType)0 && prebindEvent != AIProject.EventType.Search)
+                AnimalBase directAnimal = null;
+
+                if (intent == "pet_animal")
+                {
+                    directAnimal = FindBestPettableAnimal(girl);
+                    if (directAnimal == null)
+                        return false;
+                }
+                else if (prebindEvent != (AIProject.EventType)0 && prebindEvent != AIProject.EventType.Search)
                 {
                     directPoint = FindBestAgentActionPoint(girl, prebindEvent);
+
+                    // `search_sleep`: if no full bed exists, fall back cleanly to `ShallowSleep (31)` on a couch/hammock!
+                    if (directPoint == null && intent == "search_sleep")
+                    {
+                        directPoint = FindBestAgentActionPoint(girl, AIProject.EventType.ShallowSleep);
+                        if (directPoint != null)
+                        {
+                            prebindEvent = AIProject.EventType.ShallowSleep;
+                            targetMode = Desire.ActionType.ShallowSleep;
+                        }
+                    }
+
+                    // `search_bath`: in vanilla `SearchBath`, high-Reason girls look for a `DressIn` changing locker first
+                    // and wander if none exists; route straight to `GotoBath (98)` whenever a bath exists without a nearby locker!
+                    if (directPoint != null && intent == "search_bath")
+                    {
+                        ActionPoint dressLocker = FindBestAgentActionPoint(girl, AIProject.EventType.DressIn);
+                        if (dressLocker == null || Vector3.Distance(girl.Position, dressLocker.Position) > 28f)
+                            targetMode = Desire.ActionType.GotoBath;
+                    }
+
                     if (directPoint == null && prebindEvent == AIProject.EventType.StorageIn)
                     {
                         directPoint = FindBestAgentActionPoint(girl, AIProject.EventType.StorageOut);
                         if (directPoint != null)
                             prebindEvent = AIProject.EventType.StorageOut;
                     }
+
                     // If explicit drink has no drink table/fountain nearby, drink right on the spot (`EndTaskDrinkThere = 83`)!
                     if (directPoint == null && intent == "search_drink")
                         targetMode = Desire.ActionType.EndTaskDrinkThere;
+
+                    // Do NOT enter random `ActionPatrol` wandering if requested facility genuinely does not exist!
+                    if (directPoint == null && intent != "search_drink" && intent != "gather_items")
+                        return false;
                 }
 
                 Desire.Type mappedDesire;
@@ -3293,6 +3541,10 @@ namespace DearLink.AI
                 if (intent == "approach_talk" && player != null)
                 {
                     girl.TargetInSightActor = player;
+                }
+                else if (directAnimal != null)
+                {
+                    girl.TargetInSightAnimal = directAnimal;
                 }
                 else if (directPoint != null)
                 {
@@ -3457,12 +3709,24 @@ namespace DearLink.AI
                         continue;
 
                     // Once she arrives at her target furniture/action point (`CurrentPoint != null` or entered Cook/Bath/Sleep),
-                    // the navigation lease has SUCCEEDED — release lease WITHOUT resetting to Normal so she completes eating/resting!
+                    // or for `Take*Point` invites once the player leaves `Follow` into `DateEat`/`DateBreak`/`DateSleep`/`Sex`,
+                    // the navigation lease has SUCCEEDED — release lease WITHOUT resetting to Normal!
+                    bool isAbductLeadLease = lease.TargetMode == Desire.ActionType.TakeEatPoint
+                        || lease.TargetMode == Desire.ActionType.TakeBreakPoint
+                        || lease.TargetMode == Desire.ActionType.TakeSleepPoint
+                        || lease.TargetMode == Desire.ActionType.TakeHPoint
+                        || (guidedPlayerFollowActorKey >= 0 && key == guidedPlayerFollowActorKey);
+
+                    bool playerCurrentlyFollowing = player.PlayerController != null
+                        && player.PlayerController.State is AIProject.Player.Follow
+                        && player.Partner == actor;
+
                     if (actor.CurrentPoint != null
                         || actor.StateType == State.Type.Cook
                         || actor.StateType == State.Type.Bath
                         || actor.StateType == State.Type.Sleep
-                        || (player.Partner == actor))
+                        || (!isAbductLeadLease && player.Partner == actor)
+                        || (isAbductLeadLease && !playerCurrentlyFollowing))
                     {
                         if (succeeded == null) succeeded = new List<int>();
                         succeeded.Add(key);
@@ -3471,6 +3735,11 @@ namespace DearLink.AI
 
                     if (Time.unscaledTime >= lease.ExpiresUnscaledTime)
                     {
+                        if (isAbductLeadLease && playerCurrentlyFollowing)
+                        {
+                            ReleasePlayerFromGuidedFollowIfActive(player, actor);
+                            MapUIContainer.AddNotify("前往目标家具途中受阻，已自动解除跟随状态。");
+                        }
                         if (stalledOrExpired == null) stalledOrExpired = new List<int>();
                         stalledOrExpired.Add(key);
                         continue;
@@ -3484,6 +3753,26 @@ namespace DearLink.AI
                     else if ((Time.time - lease.LastProgressScaledTime) >= StallWindowScaledSeconds
                              && player.CommCompanion != actor)
                     {
+                        if (isAbductLeadLease && playerCurrentlyFollowing)
+                        {
+                            // First attempt a clean NavMesh repath nudge before giving up on tight custom-house doorways!
+                            if ((Time.time - lease.LastProgressScaledTime) < (StallWindowScaledSeconds + 10f)
+                                && actor.TargetInSightActionPoint != null
+                                && actor.NavMeshAgent != null && actor.NavMeshAgent.enabled && actor.NavMeshAgent.isOnNavMesh)
+                            {
+                                try
+                                {
+                                    actor.NavMeshAgent.ResetPath();
+                                    actor.NavMeshAgent.SetDestination(actor.TargetInSightActionPoint.LocatedPosition);
+                                }
+                                catch
+                                {
+                                }
+                                continue;
+                            }
+                            ReleasePlayerFromGuidedFollowIfActive(player, actor);
+                            MapUIContainer.AddNotify("「" + actor.CharaName + "」在门廊/楼梯处寻路受阻，已自动归还控制权。");
+                        }
                         if (stalledOrExpired == null) stalledOrExpired = new List<int>();
                         stalledOrExpired.Add(key);
                     }
@@ -3514,12 +3803,13 @@ namespace DearLink.AI
 
             bool allowSwitch = DearLinkPlugin.AllowModelSwitchFocusEntry != null && DearLinkPlugin.AllowModelSwitchFocusEntry.Value;
             PlayerActor player = Map.Instance.Player;
+            bool executedActionThisBatch = false;
 
             for (int i = 0; i < cmds.Count; i++)
             {
                 DownwardCommand cmd = cmds[i];
 
-                if (allowSwitch && !string.IsNullOrEmpty(cmd.SwitchFocusTo) && player.CommCompanion == null)
+                if (allowSwitch && !string.IsNullOrEmpty(cmd.SwitchFocusTo) && player.CommCompanion == null && !IslandEventJournal.IsPlayerInOngoingCoEvent(player))
                 {
                     foreach (KeyValuePair<int, AgentActor> kv in Map.Instance.AgentTable)
                     {
@@ -3535,6 +3825,9 @@ namespace DearLink.AI
                         }
                     }
                 }
+
+                if (executedActionThisBatch)
+                    break;
 
                 AgentActor target = null;
                 int targetKey = cmd.ActorKey;
@@ -3560,22 +3853,12 @@ namespace DearLink.AI
                 if (player != null && player.CommCompanion == target)
                     continue;
 
-                // Never let background `/perception` autonomous ticks interrupt an active face-to-face invitation,
-                // an active `Take*Point` co-date lead, an explicit dialogue-requested navigation lease,
-                // or an ongoing meal/cooking/bathing/sleeping session!
-                if (activePendingInvite != null && activePendingInvite.Girl == target)
+                // Unified Single-Transaction Lock (v5.2): NEVER interrupt an active invitation, pending post-comm
+                // action, ongoing player co-event (`Follow` / `DateEat` / `DateBreak` / `DateSleep`), active lease,
+                // or ongoing meal/cooking/bathing/sleeping session!
+                if (IsBusyInActiveCoActivity(target, targetKey))
                     continue;
-                if (IsInActiveCoDateLead(target, player))
-                    continue;
-                ActionLease activeLease;
-                if (ActiveLeases.TryGetValue(targetKey, out activeLease) && activeLease.IsExplicitDialogue)
-                    continue;
-                if (target.CurrentPoint != null
-                    && (target.EventKey == AIProject.EventType.Eat
-                        || target.EventKey == AIProject.EventType.Drink
-                        || target.EventKey == AIProject.EventType.Cook
-                        || target.EventKey == AIProject.EventType.Bath
-                        || target.EventKey == AIProject.EventType.Sleep))
+                if ((Time.unscaledTime - lastAutonomousActionUnscaled) < AutonomousActionCooldownSeconds)
                     continue;
 
                 bool playerBusy = IslandEventJournal.IsPlayerBusyWithFocusedTask(player);
@@ -3585,10 +3868,15 @@ namespace DearLink.AI
                 // and run off — instead physically walk up to the player face-to-face, speak, and present confirmation chips!
                 if (act.StartsWith("invite_", StringComparison.Ordinal))
                 {
-                    if (playerBusy || unansweredProactiveCount >= 2 || Vector3.Distance(target.Position, player.Position) > SensoryRadiusMeters)
+                    if (playerBusy
+                        || unansweredProactiveCount >= 2
+                        || (Time.unscaledTime - lastInviteActivityUnscaled) < UnsolicitedInviteCooldownSeconds
+                        || Vector3.Distance(target.Position, player.Position) > SensoryRadiusMeters)
                         continue;
                     unansweredProactiveCount = Mathf.Min(4, unansweredProactiveCount + 1);
                     lastProactiveFiredUnscaled = Time.unscaledTime;
+                    lastAutonomousActionUnscaled = Time.unscaledTime;
+                    executedActionThisBatch = true;
                     BeginProactiveFaceToFaceInvite(
                         target,
                         targetKey,
@@ -3601,7 +3889,7 @@ namespace DearLink.AI
                         null,
                         false,
                         false);
-                    continue;
+                    break;
                 }
 
                 // Block unsolicited approach/speech from background director if player is busy or unanswered backoff is high
@@ -3628,7 +3916,12 @@ namespace DearLink.AI
                 {
                     if (playerBusy && act == "approach_talk")
                         continue;
-                    TryExecuteIntent(target, targetKey, act, false, false);
+                    if (TryExecuteIntent(target, targetKey, act, false, false))
+                    {
+                        lastAutonomousActionUnscaled = Time.unscaledTime;
+                        executedActionThisBatch = true;
+                        break;
+                    }
                 }
             }
         }

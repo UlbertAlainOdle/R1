@@ -14,9 +14,10 @@ namespace DearLink.AI
     {
         public const string PluginGuid = "local.dear.ailink";
         public const string PluginName = "AI1116 Dear Link";
-        public const string PluginVersion = "5.1.0";
+        public const string PluginVersion = "5.2.0";
 
         internal static ManualLogSource Log;
+        internal static bool IsIsolatedSessionActive;
         internal static ConfigEntry<bool> EnabledEntry;
         internal static ConfigEntry<bool> AutoStartLocalBridgeEntry;
         internal static ConfigEntry<bool> EnableGameplayStatFeedbackEntry;
@@ -41,6 +42,21 @@ namespace DearLink.AI
         private void Awake()
         {
             Log = Logger;
+            // Dual-layer vanilla isolation guard (v5.2):
+            // Only activate when launched via the DearLink One-Click Launcher (`DEARLINK_SESSION=1`),
+            // ensuring that launching vanilla `AI-Syoujyo.exe` / `InitSetting.exe` directly NEVER loads
+            // any Harmony patches, UI, voice hooks, or background bridge processes!
+            string sessionFlag = Environment.GetEnvironmentVariable("DEARLINK_SESSION");
+            if (!string.Equals(sessionFlag, "1", StringComparison.Ordinal))
+            {
+                IsIsolatedSessionActive = false;
+                Log.LogInfo(PluginName + " " + PluginVersion + ": Vanilla launch detected (DEARLINK_SESSION!=1); staying 100% dormant.");
+                this.enabled = false;
+                Destroy(this);
+                return;
+            }
+
+            IsIsolatedSessionActive = true;
             EnabledEntry = Config.Bind("General", "Enabled", true,
                 "启用 DearLink 游戏对话与角色联动总开关。关闭后不拦截任何菜单、语音或行为。");
             AutoStartLocalBridgeEntry = Config.Bind("General", "AutoStartLocalBridge", true,
@@ -107,11 +123,20 @@ namespace DearLink.AI
 
         private void OnDestroy()
         {
+            if (!IsIsolatedSessionActive)
+                return;
             PerceptionAndArbiter.ReleaseAllLeases(true);
             NativeDialogueUI.Dispose();
             DearLinkPanel.Dispose();
             if (harmony != null)
                 harmony.UnpatchAll(PluginGuid);
+        }
+
+        private void LateUpdate()
+        {
+            if (!IsIsolatedSessionActive || EnabledEntry == null || !EnabledEntry.Value)
+                return;
+            NativeDialogueUI.EnforceCursorInLateUpdate();
         }
 
         private void TryTogglePanelDebounced()

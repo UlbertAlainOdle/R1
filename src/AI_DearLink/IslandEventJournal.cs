@@ -274,11 +274,42 @@ namespace DearLink.AI
             }
         }
 
-        internal static bool IsPlayerBusyWithFocusedTask(PlayerActor player)
+        internal static bool IsPlayerInOngoingCoEvent(PlayerActor player)
         {
             if (player == null)
                 return false;
             if (PerceptionAndArbiter.IsHSceneActive())
+                return true;
+            if (player.PlayerController != null && player.PlayerController.State != null)
+            {
+                string st = player.PlayerController.State.GetType().Name;
+                switch (st)
+                {
+                    case "Follow":
+                    case "DateEat":
+                    case "DateBreak":
+                    case "DateSleep":
+                    case "DateSearch":
+                    case "DateOpenHarbordoor":
+                    case "ExitEatEvent":
+                    case "SpecialH":
+                    case "Sex":
+                    case "Onbu":
+                    case "Break":
+                    case "Sleep":
+                    case "Lie":
+                    case "RequestEvent":
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        internal static bool IsPlayerBusyWithFocusedTask(PlayerActor player)
+        {
+            if (player == null)
+                return false;
+            if (IsPlayerInOngoingCoEvent(player))
                 return true;
             if (player.CommCompanion != null)
                 return true;
@@ -300,9 +331,15 @@ namespace DearLink.AI
                     case "DressRoom":
                     case "ClothChange":
                     case "WMap":
+                    case "Warp":
                     case "Menu":
-                    case "Sleep":
-                    case "DateSleep":
+                    case "BaseMenu":
+                    case "DeviceMenu":
+                    case "ShipMenu":
+                    case "EditChara":
+                    case "EditPlayer":
+                    case "CharaChange":
+                    case "OpeningWakeUp":
                         return true;
                 }
             }

@@ -23,9 +23,10 @@ namespace DearLink.HS2
     {
         public const string PluginGuid = "local.dear.hs2memorylogger";
         public const string PluginName = "HS2 Dear Memory Logger";
-        public const string PluginVersion = "0.2.0";
+        public const string PluginVersion = "0.3.0";
 
         internal static ManualLogSource Log;
+        internal static bool IsIsolatedSessionActive;
         internal static ConfigEntry<bool> EnabledEntry;
         internal static ConfigEntry<bool> AutoStartBridgeEntry;
         internal static ConfigEntry<string> BridgeUrlEntry;
@@ -36,6 +37,17 @@ namespace DearLink.HS2
         private void Awake()
         {
             Log = Logger;
+            string sessionFlag = Environment.GetEnvironmentVariable("DEARLINK_SESSION");
+            if (!string.Equals(sessionFlag, "1", StringComparison.Ordinal))
+            {
+                IsIsolatedSessionActive = false;
+                Log.LogInfo(PluginName + " " + PluginVersion + ": Vanilla launch detected (DEARLINK_SESSION!=1); staying 100% dormant.");
+                this.enabled = false;
+                Destroy(this);
+                return;
+            }
+
+            IsIsolatedSessionActive = true;
             EnabledEntry = Config.Bind("General", "Enabled", true,
                 "自动识别与 AI-Syoujyo 互通的绑定角色卡，并在结束互动时将场景与氛围记忆写入 Dear 离线信箱/桥接器。");
             AutoStartBridgeEntry = Config.Bind("General", "AutoStartLocalBridge", true,
@@ -62,6 +74,8 @@ namespace DearLink.HS2
 
         private void OnDestroy()
         {
+            if (!IsIsolatedSessionActive)
+                return;
             SessionTracker.FlushActiveIfNeeded("plugin_unload");
             if (harmony != null)
                 harmony.UnpatchSelf();
@@ -69,6 +83,8 @@ namespace DearLink.HS2
 
         private void OnApplicationQuit()
         {
+            if (!IsIsolatedSessionActive)
+                return;
             SessionTracker.FlushActiveIfNeeded("app_quit");
         }
 

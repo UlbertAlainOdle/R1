@@ -1,6 +1,6 @@
-# DearLink 项目交接说明（截至 v5.1.0）
+# DearLink 项目交接说明（截至 v5.2.0）
 
-> 本文档完整记录了 **DearLink**（`E:\Illusion\DearLink`，公开仓库 `https://github.com/UlbertAlainOdle/R1`）截至 **`v5.1.0`**（commit `d494751`）的所有架构设计、代码改动、原版字节码约束、第三方插件防冲突护盾、部署与回退方式，以及后续接手时的关键注意事项。
+> 本文档完整记录了 **DearLink**（`E:\Illusion\DearLink`，公开仓库 `https://github.com/UlbertAlainOdle/R1`）截至 **`v5.2.0`** 的所有架构设计、代码改动、原版字节码约束、第三方插件防冲突护盾、零侵入游戏一键端与原版隔离机制，以及后续接手时的关键注意事项。
 
 ---
 
@@ -9,9 +9,10 @@
 | 项目项 | 当前状态 |
 | :--- | :--- |
 | **工作区路径** | `E:\Illusion\DearLink` |
-| **目标游戏 1** | 《AI少女》（`E:\Illusion\AI-Syoujyo\AI1116`，Unity 2018 / BepInEx 5.x），已部署 `BepInEx\Plugins\AI1116_DearLink.dll`（`v5.1.0`） |
-| **目标游戏 2** | 《HoneySelect 2》（`E:\Illusion\HoneySelect 2`，BepInEx 5.x），已部署 `BepInEx\plugins\HS2_DearMemoryLogger.dll`（`v0.2.0`） |
-| **本地桥接守护进程** | `bridge/local_bridge.py`（`v5.1.0`，仅监听 `127.0.0.1:18765`，零前置步骤由插件或启动脚本静默自启） |
+| **目标游戏 1** | 《AI少女》（`E:\Illusion\AI-Syoujyo\AI1116`，Unity 2018 / BepInEx 5.x），静息态目录 **100% 纯净原版**；通过一键端按次隔离加载 `staging\AI1116_DearLink.dll`（`v5.2.0`）并在退出时自动清除 |
+| **目标游戏 2** | 《HoneySelect 2》（`E:\Illusion\HoneySelect 2`，BepInEx 5.x），静息态目录 **100% 纯净原版**；通过一键端按次隔离加载 `staging\HS2_DearMemoryLogger.dll`（`v0.3.0`）并在退出时自动清除 |
+| **游戏一键端** | `DearLink_游戏一键端.bat`（总控菜单） / `一键启动AI少女_play.bat` / `一键启动HS2_play.bat`（配合 `safety/launch_game.ps1` + `safety/cleanup_watcher.ps1` + `DEARLINK_SESSION=1` 双重原版隔离） |
+| **本地桥接守护进程** | `bridge/local_bridge.py`（`v5.2.0`，仅监听 `127.0.0.1:18765`，零前置步骤由一键端或插件静默自启） |
 | **远端 AI 服务端** | NVIDIA DGX Spark 上的 **Dear (Saya)** 项目（`https://github.com/UlbertAlainOdle/Dear`），通过 Tailscale HTTPS 接入 `/api/bridge/illusion/*`（主模型 vLLM `:18082` + ASR `:18103` + Qwen3-TTS `:18104`） |
 | **Git 远程仓库** | `https://github.com/UlbertAlainOdle/R1`（`main` 分支） |
 | **无损安全基线** | `safety/baseline_manifest.json`（仅本地保存，未入库），任何原版游戏文件、角色卡、存档与脚本均 **0 修改** |
@@ -63,6 +64,7 @@ flowchart LR
 | **v5.0.0** | `99ef4e3` | 零前置步骤静默自启本机桥接（`BridgeClient.EnsureBridgeOnlineAsync` + `pythonw.exe` 无窗日志 + `/admin/shutdown` 自动热升级）；新增 `safety/launch_game.ps1` 与 `一键启动AI少女_play.bat`；面板新增 `[一键重连/重启桥接]`；空间物理合理性（`MapLayer` 视线遮挡 + `RoofLayer` 室内屋檐判定 + 地标感知）；对话情绪反哺游戏 `Mood`/`Favor`/`FlavorSkill` 数值闭环；短期约定追踪与快捷互动词条。 |
 | **v5.0.1** | `9c7234a` | 扫描全部 384 个已装游戏插件后新增 4 项单边防冲突护盾：`AI_Subtitles.dll`（静音日配同步隐藏外置日文字幕）、`AI1116_AgentWelfare.dll`（心愿自动交付加 `<= 4.2m` 在场校验）、`AgentTrainer.dll` / `HideAllUI`（输入框焦点 + 关闭后 1 帧 `HotkeyBlockShield` 防 `KeypadEnter`/`Space` 漏键）、`AI_PovX.dll`（面板/对话条打开时解锁鼠标光标）。 |
 | **v5.1.0** | `27f8dd0`, `d494751` | **彻底重构邀请与进食状态机**：基于 `Assembly-CSharp.dll` 字节码实现面对面走近邀请（`PendingFaceToFaceInvite` + `[✅ 好呀，带我去吧！]`/`[❌ 先不了]`）与原版 `ChangeAbductMode` 玩家自动跟随（`PlayerController.ChangeState("Follow")` + `TakeEatPoint`/`TakeBreakPoint`/`TakeSleepPoint`/`TakeHPoint`）；实现 `SearchEatSpot (75)` 餐桌直达与姿态匹配食物兜底（彻底消除全图乱跑），并同步加固饮水/料理/休息/洗澡/睡觉直达与后台 `/perception` 防打断；修复 `REFUSAL_RE` 对“要不要”的正则误伤。 |
+| **v5.2.0** | 最新提交 | **打字全输入/准心隔离 + 单事务防并发邀约 + 全行为树加固 + 零侵入游戏一键端**：新增 28 个输入/准心隔离补丁（`MapScene.IsCursorLock`、`GameCursor.MouseLocked`、`Manager.Input.State/MoveAxis/CameraAxis/IsDown/IsPressedKey/GetAxis/ScrollValue`、`AI_PovX.Controller.showCursor` 同步，共 55 个 Harmony 补丁类 0 错误），彻底解决打字按 Shift/WASD 触发移动与鼠标锁死准心无法点按快捷条问题；实现 `IsBusyInActiveCoActivity` 单事务锁、65s 主动邀约冷却、单次 `/perception` 限 1 条动作、进行中事件禁止闲聊派生新邀约；加固 `GotoBath (98)`、`ShallowSleep (31)`、`AnimalManager` 宠物直达、`HPoint` 校验与 `Take*Point` 门廊防卡死；打造 `DearLink_游戏一键端.bat` + `cleanup_watcher.ps1` + `DEARLINK_SESSION=1` 双重隔离，确保直接打开原版游戏 100% 零残留零影响。 |
 
 ---
 
